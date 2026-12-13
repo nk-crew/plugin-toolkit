@@ -81,9 +81,10 @@ async function requireSuccess(bin, args, options) {
 
 function listen(port) {
 	return new Promise((resolve, reject) => {
-		const server = net.createServer((socket) =>
-			socket.end(OWNER_SIGNATURE)
-		);
+		const server = net.createServer((socket) => {
+			socket.on('error', () => {});
+			socket.end(OWNER_SIGNATURE, () => socket.destroy());
+		});
 		server.once('error', reject);
 		server.listen({ host: '127.0.0.1', port, exclusive: true }, () => {
 			resolve(server);

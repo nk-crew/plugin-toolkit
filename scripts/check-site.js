@@ -131,10 +131,21 @@ function isolatedConfig(root, folder, input) {
 					return false;
 				}
 				const resolved = fs.realpathSync(entry);
-				return (
-					included(resolved) &&
-					!entry.startsWith(`${resolved}${path.sep}`)
-				);
+				if (!included(resolved)) {
+					return false;
+				}
+				if (fs.lstatSync(entry).isSymbolicLink()) {
+					for (
+						let ancestor = path.dirname(entry);
+						included(ancestor);
+						ancestor = path.dirname(ancestor)
+					) {
+						if (fs.realpathSync(ancestor) === resolved) {
+							return false;
+						}
+					}
+				}
+				return true;
 			},
 		});
 		config.core = copy;

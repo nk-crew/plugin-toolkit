@@ -103,9 +103,9 @@ async function canRunHostPHPCS({ root, toolkit, signal, env }, config) {
 async function runPHPCS(context, args, withSite) {
 	const { root, toolkit, env, signal } = context;
 	const script = toolkit.phpcsScript || 'lint';
-	const target = pluginDirectory(toolkit);
+	const target = toolkit.plugins?.[0] ? pluginDirectory(toolkit) : null;
 	const config = siteConfig(root);
-	const source = config.mappings[target];
+	const source = target && config.mappings[target];
 	const hostRoot = source ? localSource(source, root) : root;
 	if (
 		args.host &&
@@ -125,13 +125,14 @@ async function runPHPCS(context, args, withSite) {
 			}
 		);
 	}
+	const directory = target || pluginDirectory(toolkit);
 	console.error('Running PHPCS in Docker.');
 	return withSite(async (siteEnv) => {
 		const commandArgs = [
 			'--config',
 			siteEnv.NK_CHECK_WP_CONFIG,
 			'run',
-			`--env-cwd=${pluginDirectory(toolkit)}`,
+			`--env-cwd=${directory}`,
 			'cli',
 			'--',
 			'composer',

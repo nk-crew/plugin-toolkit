@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
+const { once } = require('node:events');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
@@ -213,6 +214,33 @@ test('a different service on the coordination port fails with a diagnostic', asy
 		outcome.output,
 		new RegExp(`coordination port ${port} is held by another service`)
 	);
+});
+
+test('a half-open observer cannot keep a finished check running', async (t) => {
+	const f = await fixture(t);
+	const root = fs.realpathSync(f.root);
+	const port =
+		32000 +
+		(createHash('sha256').update(root).digest().readUInt16BE() % 6000);
+	const check = f.start(['run', '--', node, '-e', workload, 'lease']);
+	await until(() => f.events().length === 1);
+	const peer = net.createConnection({
+		host: '127.0.0.1',
+		port,
+		allowHalfOpen: true,
+	});
+	try {
+		peer.resume();
+		await once(peer, 'end');
+		check.child.kill('SIGTERM');
+		const result = await Promise.race([
+			check.closed,
+			delay(1500, {}, { ref: false }),
+		]);
+		assert.equal(result.status, 143, result.output);
+	} finally {
+		peer.destroy();
+	}
 });
 
 function wordpress(f) {

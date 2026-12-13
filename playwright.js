@@ -146,22 +146,23 @@ function createPlaywrightConfig({
 				return entry;
 			}
 			const scoped = { ...options };
+			const directory = path.join(
+				artifacts,
+				'reports',
+				name,
+				String(index)
+			);
 			for (const field of ['outputFile', 'outputDir', 'outputFolder']) {
 				if (!options[field]) {
 					continue;
 				}
-				const output = path.resolve(artifacts, options[field]);
-				const relative = path.relative(artifacts, output);
+				const output = path.resolve(directory, options[field]);
+				const relative = path.relative(directory, output);
 				scoped[field] =
 					relative === '..' ||
 					relative.startsWith(`..${path.sep}`) ||
 					path.isAbsolute(relative)
-						? path.join(
-								artifacts,
-								name,
-								String(index),
-								path.basename(output)
-							)
+						? path.join(directory, path.basename(output))
 						: output;
 			}
 			return [name, scoped];
