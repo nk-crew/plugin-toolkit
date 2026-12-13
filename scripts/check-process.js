@@ -5,6 +5,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const SLOT_PORTS = [46170, 46171];
 const OWNER_SIGNATURE = 'nk-plugin-toolkit\n';
+const OWNER_PROBE_TIMEOUT_MS = 2000;
 
 function command(bin, args, { cwd, env, signal, capture = false } = {}) {
 	return new Promise((resolve, reject) => {
@@ -98,7 +99,7 @@ function probeCheckOwner(port) {
 		let signature = '';
 		let reset = false;
 		socket.setEncoding('utf8');
-		socket.setTimeout(2000, () => socket.destroy());
+		socket.setTimeout(OWNER_PROBE_TIMEOUT_MS, () => socket.destroy());
 		socket.on('data', (data) => {
 			signature += data;
 			if (signature.length >= OWNER_SIGNATURE.length) {
@@ -126,6 +127,7 @@ function probeCheckOwner(port) {
 
 async function acquire(ports, signal, waitMessage, ready = () => true) {
 	let announced = false;
+	let ownerResetSince;
 	for (;;) {
 		signal.throwIfAborted();
 		for (const port of ports) {
@@ -137,20 +139,25 @@ async function acquire(ports, signal, waitMessage, ready = () => true) {
 					throw error;
 				}
 				if (ports.length === 1) {
-					let checkOwner = await probeCheckOwner(port);
+					const checkOwner = await probeCheckOwner(port);
 					if (checkOwner === null) {
 						// Closing a listener can reset a connection before it sends its signature.
-						signal.throwIfAborted();
-						checkOwner = await probeCheckOwner(port);
+						const now = performance.now();
+						ownerResetSince ??= now;
+						if (now - ownerResetSince < OWNER_PROBE_TIMEOUT_MS) {
+							continue;
+						}
 					}
 					if (!checkOwner) {
 						throw new Error(
 							`The check coordination port ${port} is held by another service.`
 						);
 					}
+					ownerResetSince = undefined;
 				}
 				continue;
 			}
+			ownerResetSince = undefined;
 			let admitted = false;
 			try {
 				signal.throwIfAborted();

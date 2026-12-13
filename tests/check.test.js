@@ -217,13 +217,19 @@ test('a different service on the coordination port fails with a diagnostic', asy
 	);
 });
 
-test('a checkout waiter acquires the port after a reset during handoff', async (t) => {
-	const owner = net.createServer((socket) => {
-		owner.close();
+test('a checkout waiter acquires the port after two consecutive owner resets', async (t) => {
+	const successor = net.createServer((socket) => {
+		successor.close();
 		socket.resetAndDestroy();
+	});
+	const owner = net.createServer((socket) => {
+		const { port } = owner.address();
+		owner.close();
+		successor.listen(port, '127.0.0.1', () => socket.resetAndDestroy());
 	});
 	await new Promise((resolve) => owner.listen(0, '127.0.0.1', resolve));
 	t.after(() => owner.close());
+	t.after(() => successor.close());
 	const { port } = owner.address();
 	const release = await acquire(
 		[port],
@@ -239,7 +245,11 @@ test('a different service that keeps resetting connections is rejected', async (
 	t.after(() => server.close());
 	const { port } = server.address();
 	await assert.rejects(
-		acquire([port], AbortSignal.timeout(5000), 'Unexpected wait'),
+		acquire(
+			[port],
+			AbortSignal.timeout(5000),
+			'Waiting for checks in this checkout to finish.'
+		),
 		new RegExp(`coordination port ${port} is held by another service`)
 	);
 });
