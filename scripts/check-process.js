@@ -5,6 +5,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const SLOT_PORTS = [46170, 46171];
 const OWNER_SIGNATURE = 'nk-plugin-toolkit\n';
+const OWNER_PROBE_TIMEOUT_MS = 2000;
 
 function command(bin, args, { cwd, env, signal, capture = false } = {}) {
 	return new Promise((resolve, reject) => {
@@ -92,30 +93,51 @@ function listen(port) {
 	});
 }
 
-function belongsToCheck(port) {
-	return new Promise((resolve) => {
+async function probeCheckOwner(port, signal) {
+	signal.throwIfAborted();
+	const owner = await new Promise((resolve) => {
 		const socket = net.createConnection({ host: '127.0.0.1', port });
+		// Node 22 keeps the connection's built-in abort listener after close.
+		const abort = () => socket.destroy();
+		signal.addEventListener('abort', abort, { once: true });
 		let signature = '';
+		let connectionError;
 		socket.setEncoding('utf8');
-		socket.setTimeout(2000, () => socket.destroy());
+		socket.setTimeout(OWNER_PROBE_TIMEOUT_MS, () => socket.destroy());
 		socket.on('data', (data) => {
 			signature += data;
 			if (signature.length >= OWNER_SIGNATURE.length) {
 				socket.destroy();
 			}
 		});
-		socket.on('error', (error) => {
-			if (error.code === 'ECONNREFUSED') {
-				// The check released its lease between bind and connect.
-				resolve(true);
-			}
+		socket.once('error', (error) => {
+			connectionError = error.code;
 		});
-		socket.once('close', () => resolve(signature === OWNER_SIGNATURE));
+		socket.once('close', () => {
+			signal.removeEventListener('abort', abort);
+			// The port can become free between bind and connect.
+			if (
+				connectionError === 'ECONNREFUSED' ||
+				signature === OWNER_SIGNATURE
+			) {
+				resolve(true);
+				return;
+			}
+			resolve(
+				connectionError === 'ECONNRESET' &&
+					OWNER_SIGNATURE.startsWith(signature)
+					? null
+					: false
+			);
+		});
 	});
+	signal.throwIfAborted();
+	return owner;
 }
 
 async function acquire(ports, signal, waitMessage, ready = () => true) {
 	let announced = false;
+	let ownerResetSince;
 	for (;;) {
 		signal.throwIfAborted();
 		for (const port of ports) {
@@ -126,13 +148,29 @@ async function acquire(ports, signal, waitMessage, ready = () => true) {
 				if (error.code !== 'EADDRINUSE') {
 					throw error;
 				}
-				if (ports.length === 1 && !(await belongsToCheck(port))) {
-					throw new Error(
-						`The check coordination port ${port} is held by another service.`
-					);
+				if (ports.length === 1) {
+					let checkOwner = await probeCheckOwner(port, signal);
+					if (checkOwner === null) {
+						// Closing a listener can reset a connection before it sends its signature.
+						checkOwner = await probeCheckOwner(port, signal);
+					}
+					if (checkOwner === null) {
+						const now = performance.now();
+						ownerResetSince ??= now;
+						if (now - ownerResetSince < OWNER_PROBE_TIMEOUT_MS) {
+							continue;
+						}
+					}
+					if (!checkOwner) {
+						throw new Error(
+							`The check coordination port ${port} is held by another service.`
+						);
+					}
+					ownerResetSince = undefined;
 				}
 				continue;
 			}
+			ownerResetSince = undefined;
 			let admitted = false;
 			try {
 				signal.throwIfAborted();

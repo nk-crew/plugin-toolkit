@@ -1,13 +1,14 @@
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { once } = require('node:events');
+const { getEventListeners, once } = require('node:events');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
+const { acquire } = require('../scripts/check-process.js');
 
 const scripts = path.join(__dirname, '../scripts');
 const node = process.execPath;
@@ -213,6 +214,73 @@ test('a different service on the coordination port fails with a diagnostic', asy
 	assert.match(
 		outcome.output,
 		new RegExp(`coordination port ${port} is held by another service`)
+	);
+});
+
+test('a checkout waiter survives rapid handoffs and releases abort listeners', async (t) => {
+	let handoffs = 5;
+	function departingOwner(port) {
+		const server = net.createServer((socket) => {
+			const address = server.address();
+			server.close();
+			if (--handoffs === 0) {
+				socket.resetAndDestroy();
+				return;
+			}
+			departingOwner(address.port).once('listening', () => {
+				socket.resetAndDestroy();
+			});
+		});
+		t.after(() => server.close());
+		server.listen(port, '127.0.0.1');
+		return server;
+	}
+
+	const owner = departingOwner(0);
+	await once(owner, 'listening');
+	const { port } = owner.address();
+	const signal = AbortSignal.timeout(5000);
+	const release = await acquire(
+		[port],
+		signal,
+		'Waiting for checks in this checkout to finish.'
+	);
+	t.after(release);
+	assert.equal(getEventListeners(signal, 'abort').length, 0);
+});
+
+test('a different service that keeps resetting connections is rejected', async (t) => {
+	const server = net.createServer((socket) => socket.resetAndDestroy());
+	await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+	t.after(() => server.close());
+	const { port } = server.address();
+	await assert.rejects(
+		acquire(
+			[port],
+			AbortSignal.timeout(5000),
+			'Waiting for checks in this checkout to finish.'
+		),
+		new RegExp(`coordination port ${port} is held by another service`)
+	);
+});
+
+test('cancelling during a handoff probe reports the cancellation', async (t) => {
+	const controller = new AbortController();
+	let reset = false;
+	const server = net.createServer((socket) => {
+		if (!reset) {
+			reset = true;
+			socket.resetAndDestroy();
+			return;
+		}
+		controller.abort(new Error('Checkout wait cancelled.'));
+	});
+	await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+	t.after(() => server.close());
+	const { port } = server.address();
+	await assert.rejects(
+		acquire([port], controller.signal, 'Waiting for the check to finish.'),
+		{ message: 'Checkout wait cancelled.' }
 	);
 });
 
