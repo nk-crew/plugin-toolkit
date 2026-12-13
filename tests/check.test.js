@@ -254,6 +254,26 @@ test('a different service that keeps resetting connections is rejected', async (
 	);
 });
 
+test('cancelling during a handoff probe reports the cancellation', async (t) => {
+	const controller = new AbortController();
+	let reset = false;
+	const server = net.createServer((socket) => {
+		if (!reset) {
+			reset = true;
+			socket.resetAndDestroy();
+			return;
+		}
+		controller.abort(new Error('Checkout wait cancelled.'));
+	});
+	await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+	t.after(() => server.close());
+	const { port } = server.address();
+	await assert.rejects(
+		acquire([port], controller.signal, 'Waiting for the check to finish.'),
+		{ message: 'Checkout wait cancelled.' }
+	);
+});
+
 test('a half-open observer cannot keep a finished check running', async (t) => {
 	const f = await fixture(t);
 	const root = fs.realpathSync(f.root);

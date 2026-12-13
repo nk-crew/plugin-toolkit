@@ -93,9 +93,13 @@ function listen(port) {
 	});
 }
 
-function probeCheckOwner(port) {
+function probeCheckOwner(port, signal) {
 	return new Promise((resolve) => {
-		const socket = net.createConnection({ host: '127.0.0.1', port });
+		const socket = net.createConnection({
+			host: '127.0.0.1',
+			port,
+			signal,
+		});
 		let signature = '';
 		let reset = false;
 		socket.setEncoding('utf8');
@@ -139,7 +143,8 @@ async function acquire(ports, signal, waitMessage, ready = () => true) {
 					throw error;
 				}
 				if (ports.length === 1) {
-					const checkOwner = await probeCheckOwner(port);
+					const checkOwner = await probeCheckOwner(port, signal);
+					signal.throwIfAborted();
 					if (checkOwner === null) {
 						// Closing a listener can reset a connection before it sends its signature.
 						const now = performance.now();
