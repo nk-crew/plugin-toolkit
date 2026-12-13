@@ -217,19 +217,27 @@ test('a different service on the coordination port fails with a diagnostic', asy
 	);
 });
 
-test('a checkout waiter acquires the port after two consecutive owner resets', async (t) => {
-	const successor = net.createServer((socket) => {
-		successor.close();
-		socket.resetAndDestroy();
-	});
-	const owner = net.createServer((socket) => {
-		const { port } = owner.address();
-		owner.close();
-		successor.listen(port, '127.0.0.1', () => socket.resetAndDestroy());
-	});
-	await new Promise((resolve) => owner.listen(0, '127.0.0.1', resolve));
-	t.after(() => owner.close());
-	t.after(() => successor.close());
+test('a checkout waiter acquires the port after rapid successive handoffs', async (t) => {
+	let handoffs = 5;
+	function departingOwner(port) {
+		const server = net.createServer((socket) => {
+			const address = server.address();
+			server.close();
+			if (--handoffs === 0) {
+				socket.resetAndDestroy();
+				return;
+			}
+			departingOwner(address.port).once('listening', () => {
+				socket.resetAndDestroy();
+			});
+		});
+		t.after(() => server.close());
+		server.listen(port, '127.0.0.1');
+		return server;
+	}
+
+	const owner = departingOwner(0);
+	await once(owner, 'listening');
 	const { port } = owner.address();
 	const release = await acquire(
 		[port],
