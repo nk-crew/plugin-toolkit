@@ -1,0 +1,219 @@
+const { spawn } = require('node:child_process');
+const net = require('node:net');
+const os = require('node:os');
+const { setTimeout: delay } = require('node:timers/promises');
+
+const SLOT_PORTS = [46170, 46171];
+const OWNER_SIGNATURE = 'nk-plugin-toolkit\n';
+
+function command(bin, args, { cwd, env, signal, capture = false } = {}) {
+	return new Promise((resolve, reject) => {
+		signal?.throwIfAborted();
+		const group =
+			process.platform !== 'win32' && !process.env.NK_CHECK_OWNER;
+		const child = spawn(bin, args, {
+			cwd,
+			env,
+			detached: group,
+			stdio: capture ? ['ignore', 'pipe', 'ignore'] : 'inherit',
+		});
+		let stdout = '';
+		child.stdout?.setEncoding('utf8');
+		child.stdout?.on('data', (data) => {
+			stdout += data;
+		});
+		const stop = (name) => {
+			if (child.pid) {
+				signalProcess(group ? -child.pid : child.pid, name);
+			}
+		};
+		const report = (active) => {
+			if (group && child.pid && process.connected) {
+				process.send({ group: child.pid, active }, () => {});
+			}
+		};
+		report(true);
+		let deadline;
+		const abort = () => {
+			stop('SIGTERM');
+			deadline = setTimeout(() => stop('SIGKILL'), 5000);
+			deadline.unref();
+		};
+		signal?.addEventListener('abort', abort, { once: true });
+		child.once('error', reject);
+		child.once('close', (status, received) => {
+			report(false);
+			signal?.removeEventListener('abort', abort);
+			clearTimeout(deadline);
+			if (signal?.aborted) {
+				// A shell can exit while a grandchild in its process group is still alive.
+				stop('SIGKILL');
+				reject(signal.reason);
+				return;
+			}
+			resolve({
+				status: status ?? 128 + (os.constants.signals[received] || 1),
+				stdout,
+			});
+		});
+	});
+}
+
+function signalProcess(pid, name) {
+	try {
+		process.kill(pid, name);
+	} catch (error) {
+		if (error.code !== 'ESRCH') {
+			throw error;
+		}
+	}
+}
+
+async function requireSuccess(bin, args, options) {
+	const { status, stdout } = await command(bin, args, options);
+	if (status) {
+		throw Object.assign(new Error(`${bin} exited with status ${status}.`), {
+			status,
+		});
+	}
+	return stdout.trim();
+}
+
+function listen(port) {
+	return new Promise((resolve, reject) => {
+		const server = net.createServer((socket) => {
+			socket.on('error', () => {});
+			socket.end(OWNER_SIGNATURE, () => socket.destroy());
+		});
+		server.once('error', reject);
+		server.listen({ host: '127.0.0.1', port, exclusive: true }, () => {
+			resolve(server);
+		});
+	});
+}
+
+function belongsToCheck(port) {
+	return new Promise((resolve) => {
+		const socket = net.createConnection({ host: '127.0.0.1', port });
+		let signature = '';
+		socket.setEncoding('utf8');
+		socket.setTimeout(2000, () => socket.destroy());
+		socket.on('data', (data) => {
+			signature += data;
+			if (signature.length >= OWNER_SIGNATURE.length) {
+				socket.destroy();
+			}
+		});
+		socket.on('error', (error) => {
+			if (error.code === 'ECONNREFUSED') {
+				// The check released its lease between bind and connect.
+				resolve(true);
+			}
+		});
+		socket.once('close', () => resolve(signature === OWNER_SIGNATURE));
+	});
+}
+
+async function acquire(ports, signal, waitMessage, ready = () => true) {
+	let announced = false;
+	for (;;) {
+		signal.throwIfAborted();
+		for (const port of ports) {
+			let server;
+			try {
+				server = await listen(port);
+			} catch (error) {
+				if (error.code !== 'EADDRINUSE') {
+					throw error;
+				}
+				if (ports.length === 1 && !(await belongsToCheck(port))) {
+					throw new Error(
+						`The check coordination port ${port} is held by another service.`
+					);
+				}
+				continue;
+			}
+			let admitted = false;
+			try {
+				signal.throwIfAborted();
+				admitted = await ready();
+				if (admitted) {
+					return () => server.close();
+				}
+			} finally {
+				if (!admitted) {
+					server.close();
+				}
+			}
+			break;
+		}
+		if (!announced) {
+			console.error(waitMessage);
+			announced = true;
+		}
+		await delay(500, undefined, { signal });
+	}
+}
+
+async function availablePort() {
+	const server = await listen(0);
+	const { port } = server.address();
+	await new Promise((resolve) => server.close(resolve));
+	return port;
+}
+
+async function localSlot(signal, cwd, gate) {
+	if (process.env.CI) {
+		return () => {};
+	}
+	return acquire(
+		SLOT_PORTS,
+		signal,
+		'Waiting for a local check slot and available memory.',
+		async () => {
+			if (!gate) {
+				return true;
+			}
+			const { status } = await command(process.execPath, [gate, 'gate'], {
+				cwd,
+				signal,
+			});
+			if (status !== 0 && status !== 75) {
+				throw new Error(
+					`The devservers gate exited with status ${status}.`
+				);
+			}
+			return status === 0;
+		}
+	);
+}
+
+async function reserveSitePort(signal) {
+	for (;;) {
+		signal.throwIfAborted();
+		const port = 10000 + Math.floor(Math.random() * 6000);
+		let lease;
+		try {
+			// Keep the companion port bound while Docker takes the HTTP port.
+			lease = await listen(port + 6000);
+			const probe = await listen(port);
+			await new Promise((resolve) => probe.close(resolve));
+			return { port, release: () => lease.close() };
+		} catch (error) {
+			lease?.close();
+			if (error.code !== 'EADDRINUSE') {
+				throw error;
+			}
+		}
+	}
+}
+
+module.exports = {
+	acquire,
+	availablePort,
+	command,
+	localSlot,
+	requireSuccess,
+	reserveSitePort,
+	signalProcess,
+};

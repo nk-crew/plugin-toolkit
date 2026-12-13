@@ -44,7 +44,8 @@ function createPlaywrightConfig({
 	reporters = [],
 	overrides = {},
 }) {
-	const { testsPort } = getPorts({ claim: true });
+	const isolated = Boolean(process.env.NK_CHECK_WP_CONFIG);
+	const { testsPort } = getPorts({ claim: !isolated });
 	const baseURL = process.env.WP_BASE_URL || `http://localhost:${testsPort}`;
 
 	// `@wordpress/e2e-test-utils-playwright` reads this from the environment
@@ -55,7 +56,7 @@ function createPlaywrightConfig({
 	// `[['list']]` and `'list'` the same.
 	const defaultReporters = process.env.CI ? [['github']] : [['list']];
 
-	return {
+	const config = {
 		// `overrides.reporter` still wins, via the spread at the end.
 		reporter: [...defaultReporters, ...reporters.map(toReporterEntry)],
 		forbidOnly: !!process.env.CI,
@@ -135,7 +136,39 @@ function createPlaywrightConfig({
 			},
 		],
 		...overrides,
+		...(isolated && { webServer: undefined }),
 	};
+	const artifacts = process.env.NK_CHECK_ARTIFACTS;
+	if (artifacts && Array.isArray(config.reporter)) {
+		config.reporter = config.reporter.map((entry, index) => {
+			const [name, options] = toReporterEntry(entry);
+			if (!['json', 'junit', 'blob', 'html'].includes(name) || !options) {
+				return entry;
+			}
+			const scoped = { ...options };
+			const directory = path.join(
+				artifacts,
+				'reports',
+				name,
+				String(index)
+			);
+			for (const field of ['outputFile', 'outputDir', 'outputFolder']) {
+				if (!options[field]) {
+					continue;
+				}
+				const output = path.resolve(directory, options[field]);
+				const relative = path.relative(directory, output);
+				scoped[field] =
+					relative === '..' ||
+					relative.startsWith(`..${path.sep}`) ||
+					path.isAbsolute(relative)
+						? path.join(directory, path.basename(output))
+						: output;
+			}
+			return [name, scoped];
+		});
+	}
+	return config;
 }
 
 module.exports = { createPlaywrightConfig };

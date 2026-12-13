@@ -1,0 +1,528 @@
+const assert = require('node:assert/strict');
+const { spawn, spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const { once } = require('node:events');
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const { setTimeout: delay } = require('node:timers/promises');
+
+const scripts = path.join(__dirname, '../scripts');
+const node = process.execPath;
+
+async function fixture(t) {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'toolkit-check-test-'));
+	const bin = path.join(root, 'node_modules/.bin');
+	const log = path.join(root, 'log.jsonl');
+	const wpEnv = path.join(root, 'node_modules/@wordpress/env');
+	const tmp = path.join(root, 'tmp');
+	fs.mkdirSync(bin, { recursive: true });
+	fs.mkdirSync(wpEnv, { recursive: true });
+	fs.mkdirSync(tmp);
+	const alias = path.join(root, 'tmp-alias');
+	fs.symlinkSync(tmp, alias);
+	fs.writeFileSync(path.join(wpEnv, 'package.json'), '{"version":"12.2.0"}');
+	fs.writeFileSync(path.join(root, 'package.json'), '{}');
+	fs.writeFileSync(log, '');
+	const listeners = await Promise.all(
+		[0, 0].map(
+			() =>
+				new Promise((resolve) => {
+					const server = net.createServer();
+					server.listen(0, '127.0.0.1', () => resolve(server));
+				})
+		)
+	);
+	const ports = listeners.map((server) => server.address().port);
+	await Promise.all(
+		listeners.map(
+			(server) => new Promise((resolve) => server.close(resolve))
+		)
+	);
+	const preload = path.join(root, 'test-slots.cjs');
+	fs.writeFileSync(
+		preload,
+		`
+		const { Server } = require('node:net');
+		const listen = Server.prototype.listen;
+		Server.prototype.listen = function(options, ...args) {
+			const port = ${JSON.stringify(ports)}[options?.port - 46170];
+			return listen.call(this, port ? { ...options, port } : options, ...args);
+		};
+	`
+	);
+	const env = {
+		...process.env,
+		CI: '',
+		NODE_OPTIONS: `--require=${preload}`,
+		PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+		TMPDIR: alias,
+		WP_ENV_HOME: path.join(root, 'manual-site'),
+		NK_DEVSERVER_GATE: path.join(root, 'gate.cjs'),
+		FIXTURE_LOG: log,
+	};
+	const write = (target, source) =>
+		fs.writeFileSync(path.join(root, target), source);
+	write('gate.cjs', '');
+	const children = new Set();
+
+	function binary(name, source) {
+		fs.writeFileSync(path.join(bin, name), `#!${node}\n${source}\n`, {
+			mode: 0o755,
+		});
+	}
+
+	function start(args, extraEnv, cwd = root) {
+		const child = spawn(node, [path.join(scripts, 'check.js'), ...args], {
+			cwd,
+			env: { ...env, ...extraEnv },
+			stdio: ['ignore', 'pipe', 'pipe'],
+		});
+		children.add(child);
+		let output = '';
+		for (const stream of [child.stdout, child.stderr]) {
+			stream.setEncoding('utf8');
+			stream.on('data', (text) => {
+				output += text;
+			});
+		}
+		const closed = new Promise((resolve) => {
+			child.once('close', (status, signal) => {
+				children.delete(child);
+				resolve({ status, signal, output });
+			});
+		});
+		return { child, closed };
+	}
+
+	t.after(async () => {
+		const pending = [...children].map(
+			(child) =>
+				new Promise((resolve) => {
+					child.once('close', resolve);
+					child.kill('SIGTERM');
+				})
+		);
+		await Promise.all(pending);
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+
+	const events = () =>
+		fs
+			.readFileSync(log, 'utf8')
+			.trim()
+			.split('\n')
+			.filter(Boolean)
+			.map(JSON.parse);
+	return { root, tmp, log, bin, binary, start, events, write };
+}
+
+async function until(predicate) {
+	for (let attempt = 0; attempt < 200; attempt++) {
+		if (predicate()) {
+			return;
+		}
+		await delay(25);
+	}
+	assert.fail('Timed out waiting for the fixture');
+}
+
+const workload = `
+	const fs = require('node:fs');
+	const log = process.env.FIXTURE_LOG;
+	const enter = process.argv[1];
+	fs.appendFileSync(log, JSON.stringify(['enter', enter]) + '\\n');
+	const finish = () => {
+		fs.appendFileSync(log, JSON.stringify(['exit', enter]) + '\\n');
+		process.exit();
+	};
+	process.on('SIGTERM', finish);
+	setInterval(() => {}, 30_000);
+`;
+
+test('local slots admit two processes and recover after their owner is killed', async (t) => {
+	const fixtureDir = await fixture(t);
+	const run = (id) => {
+		const cwd = path.join(fixtureDir.root, id);
+		fs.mkdirSync(cwd);
+		fs.writeFileSync(path.join(cwd, 'package.json'), '{}');
+		return fixtureDir.start(
+			['run', '--', node, '-e', workload, id],
+			{},
+			cwd
+		);
+	};
+	const first = run('a');
+	const second = run('b');
+	await until(() => fixtureDir.events().length === 2);
+	const queued = run('c');
+	await delay(600);
+	assert.equal(fixtureDir.events().length, 2);
+	assert.ok(first.child.kill('SIGKILL'));
+	await until(() =>
+		fixtureDir
+			.events()
+			.some(([event, id]) => id === 'c' && event === 'enter')
+	);
+	const events = fixtureDir.events();
+	assert.ok(
+		events.findIndex((event) => event[0] === 'exit' && event[1] === 'a') <
+			events.findIndex(
+				(event) => event[0] === 'enter' && event[1] === 'c'
+			)
+	);
+	for (const { child } of [second, queued]) {
+		child.kill('SIGTERM');
+	}
+	assert.equal((await second.closed).status, 143);
+	assert.equal((await queued.closed).status, 143);
+});
+
+test('one checkout cannot overlap an install with another check', async (t) => {
+	const f = await fixture(t);
+	const first = f.start(['run', '--', node, '-e', workload, 'install']);
+	await until(() => f.events().length === 1);
+	const second = f.start(['run', '--', node, '-e', workload, 'check']);
+	await delay(600);
+	assert.deepEqual(f.events(), [['enter', 'install']]);
+	first.child.kill('SIGTERM');
+	await until(() =>
+		f
+			.events()
+			.some(([event, name]) => event === 'enter' && name === 'check')
+	);
+	second.child.kill('SIGTERM');
+	await second.closed;
+});
+
+test('a different service on the coordination port fails with a diagnostic', async (t) => {
+	const f = await fixture(t);
+	const root = fs.realpathSync(f.root);
+	const port =
+		32000 +
+		(createHash('sha256').update(root).digest().readUInt16BE() % 6000);
+	const server = net.createServer((socket) =>
+		socket.end('unrelated service')
+	);
+	await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
+	t.after(() => server.close());
+	const outcome = await f.start(['run', '--', node, '-e', '']).closed;
+	assert.equal(outcome.status, 1, outcome.output);
+	assert.match(
+		outcome.output,
+		new RegExp(`coordination port ${port} is held by another service`)
+	);
+});
+
+test('a half-open observer cannot keep a finished check running', async (t) => {
+	const f = await fixture(t);
+	const root = fs.realpathSync(f.root);
+	const port =
+		32000 +
+		(createHash('sha256').update(root).digest().readUInt16BE() % 6000);
+	const check = f.start(['run', '--', node, '-e', workload, 'lease']);
+	await until(() => f.events().length === 1);
+	const peer = net.createConnection({
+		host: '127.0.0.1',
+		port,
+		allowHalfOpen: true,
+	});
+	try {
+		peer.resume();
+		await once(peer, 'end');
+		check.child.kill('SIGTERM');
+		const result = await Promise.race([
+			check.closed,
+			delay(1500, {}, { ref: false }),
+		]);
+		assert.equal(result.status, 143, result.output);
+	} finally {
+		peer.destroy();
+	}
+});
+
+function wordpress(f) {
+	f.write(
+		'.wp-env.json',
+		JSON.stringify({
+			phpVersion: '8.3',
+			config: { WP_DEBUG: true, SCRIPT_DEBUG: true },
+			mappings: { 'wp-content/plugins/main-plugin': '.' },
+			env: {
+				tests: {
+					multisite: true,
+					mappings: {
+						'wp-content/plugins/test-helper': './tests/helper',
+					},
+				},
+			},
+		})
+	);
+	f.write('manual-site', 'external');
+	f.binary(
+		'wp-env',
+		`
+		const fs = require('node:fs');
+		const path = require('node:path');
+		const { spawn, spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+		const env = process.env;
+		const log = (event) => fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(event) + '\\n');
+		const args = process.argv.slice(2);
+		if (!args.includes('start')) {
+			log(['wp-env', env.COMPOSE_PROJECT_NAME, args]);
+			process.exit(0);
+		}
+		const config = JSON.parse(fs.readFileSync(env.NK_CHECK_WP_CONFIG, 'utf8'));
+		const compose = path.join(env.WP_ENV_HOME, 'fake', 'docker-compose.yml');
+		fs.mkdirSync(path.dirname(compose), { recursive: true });
+		fs.writeFileSync(compose, '');
+		const cache = Object.values(fs.readdirSync(env.WP_ENV_HOME)).some(
+			(name) => fs.existsSync(path.join(env.WP_ENV_HOME, name, 'WordPress/.git'))
+		);
+		log(['start', env.COMPOSE_PROJECT_NAME, env.WP_ENV_PORT, config, {
+			owner: process.ppid, cache, gitDir: env.GIT_DIR,
+			wpConfig: config.core && fs.existsSync(path.join(config.core, 'wp-config.php')),
+			wpIncludes: config.core && fs.existsSync(path.join(config.core, 'wp-includes/index.php')),
+		}]);
+		if (env.FAIL_STARTUP) process.exit(19);
+		const child = spawn(process.execPath, ['-e',
+			'require("node:http").createServer((req, res) => res.end("WordPress")).listen(Number(process.env.WP_ENV_PORT), () => process.send("ready"));'
+		], { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+		child.once('message', () => {
+			fs.writeFileSync(path.join(env.WP_ENV_HOME, 'pid'), String(child.pid));
+			child.disconnect();
+			child.unref();
+		});
+	`
+	);
+	f.binary(
+		'docker',
+		`
+		const fs = require('node:fs');
+		const path = require('node:path');
+		const env = process.env;
+		const pidFile = path.join(env.WP_ENV_HOME, 'pid');
+		if (fs.existsSync(pidFile)) process.kill(Number(fs.readFileSync(pidFile)), 'SIGTERM');
+		fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(['down', env.COMPOSE_PROJECT_NAME, process.argv.slice(2)]) + '\\n');
+	`
+	);
+	fs.symlinkSync(
+		path.join(scripts, 'wp-env.js'),
+		path.join(f.bin, 'nk-wp-env')
+	);
+}
+
+test('nested checks reuse one test site and keep the external site untouched', async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	const { closed } = f.start([
+		'test',
+		'--',
+		'sh',
+		'-ec',
+		`nk-wp-env start && "${node}" "${path.join(scripts, 'check.js')}" run -- nk-wp-env run tests-cli -- wp db check`,
+	]);
+	const result = await closed;
+	assert.equal(result.status, 0, result.output);
+	const [start, cli, down] = f.events();
+	assert.deepEqual(
+		f.events().map(([action]) => action),
+		['start', 'wp-env', 'down']
+	);
+	assert.equal(start[3].testsEnvironment, false);
+	assert.equal(start[3].multisite, true);
+	assert.equal(start[3].config.WP_DEBUG, false);
+	assert.equal(start[3].config.SCRIPT_DEBUG, false);
+	assert.equal(
+		start[3].mappings['wp-content/plugins/test-helper'],
+		'./tests/helper'
+	);
+	assert.deepEqual(cli[2].slice(2), [
+		'run',
+		'cli',
+		'--',
+		'wp',
+		'db',
+		'check',
+	]);
+	assert.equal(down[1], start[1]);
+	assert.equal(
+		fs.readFileSync(path.join(f.root, 'manual-site'), 'utf8'),
+		'external'
+	);
+	assert.deepEqual(fs.readdirSync(f.tmp), []);
+});
+
+test('failed startup and interrupted work both clean the owned site', async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	const failed = await f.start(
+		['test', '--', node, '-e', 'throw Error("must not run")'],
+		{ FAIL_STARTUP: '1' }
+	).closed;
+	assert.equal(failed.status, 19, failed.output);
+	assert.deepEqual(
+		f.events().map(([action]) => action),
+		['start', 'down']
+	);
+
+	const active = f.start(['test', '--', node, '-e', workload, 'test']);
+	await until(() => f.events().some(([action]) => action === 'enter'));
+	active.child.kill('SIGTERM');
+	assert.equal((await active.closed).status, 143);
+	assert.deepEqual(
+		f.events().map(([action]) => action),
+		['start', 'down', 'start', 'enter', 'exit', 'down']
+	);
+	assert.deepEqual(fs.readdirSync(f.tmp), []);
+});
+
+test('a killed worker leaves its parent enough information to clean the site', async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	const active = f.start([
+		'test',
+		'--',
+		node,
+		'-e',
+		workload,
+		'killed-worker',
+	]);
+	await until(() => f.events().some(([action]) => action === 'enter'));
+	const [site] = f.events();
+	process.kill(site[4].owner, 'SIGKILL');
+	const result = await active.closed;
+	assert.equal(result.status, 137, result.output);
+	assert.deepEqual(
+		f.events().map(([action]) => action),
+		['start', 'enter', 'down']
+	);
+	assert.equal(f.events().at(-1)[1], site[1]);
+	assert.deepEqual(fs.readdirSync(f.tmp), []);
+});
+
+test('cleanup continues when one Compose project fails to stop', async (t) => {
+	const f = await fixture(t);
+	for (const site of ['site-failed', 'site-healthy']) {
+		const folder = path.join(f.tmp, site, 'wp-env/compose');
+		fs.mkdirSync(folder, { recursive: true });
+		fs.writeFileSync(path.join(folder, 'docker-compose.yml'), '');
+	}
+	f.binary(
+		'docker',
+		`
+		if (process.argv.some((arg) => arg.includes('site-failed'))) process.exit(19);
+	`
+	);
+	const result = await f.start([
+		'run',
+		'--',
+		node,
+		'-e',
+		`require(${JSON.stringify(path.join(scripts, 'check-site.js'))}).cleanupChecks(${JSON.stringify(f.tmp)}, process.cwd()).catch((error) => { console.error(error.message); process.exitCode = 1; });`,
+	]).closed;
+	assert.equal(result.status, 1, result.output);
+	assert.match(result.output, /Could not clean up.*site-failed/);
+	assert.deepEqual(fs.readdirSync(f.tmp), ['site-failed']);
+});
+
+test('a custom core uses its own source and drops inherited site and Git settings', async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	const cache = path.join(
+		f.root,
+		'node_modules/.cache/nk-plugin-toolkit/12.2.0/WordPress'
+	);
+	fs.mkdirSync(cache, { recursive: true });
+	const fork = await f.start(['test', '--', node, '-e', ''], {
+		WP_ENV_CORE: 'OtherOrg/WordPress#main',
+		GIT_DIR: path.join(f.root, 'invalid-caller-repository'),
+	}).closed;
+	assert.equal(fork.status, 0, fork.output);
+	assert.equal(f.events()[0][4].cache, false);
+	assert.equal(f.events()[0][4].gitDir, undefined);
+
+	fs.mkdirSync(path.join(f.root, 'local-core'));
+	f.write('local-core/wp-config.php', '<?php /* synthetic site config */');
+	fs.mkdirSync(path.join(f.root, 'local-core/linked-includes'));
+	f.write('local-core/linked-includes/index.php', '<?php');
+	fs.symlinkSync(
+		'linked-includes',
+		path.join(f.root, 'local-core/wp-includes')
+	);
+
+	const local = await f.start(['test', '--', node, '-e', ''], {
+		WP_ENV_CORE: './local-core',
+	}).closed;
+	assert.equal(local.status, 0, local.output);
+	assert.equal(f.events()[2][4].wpConfig, false);
+	assert.equal(f.events()[2][4].wpIncludes, true);
+	assert.equal(
+		fs.existsSync(path.join(f.root, 'local-core/wp-config.php')),
+		true
+	);
+});
+
+test('Playground listens on loopback', () => {
+	const result = spawnSync(
+		node,
+		[
+			'--require',
+			path.join(scripts, 'playground-loopback.js'),
+			'-e',
+			'const server = require("node:net").createServer(); server.listen(0, () => { console.log(server.address().address); server.close(); });',
+		],
+		{ encoding: 'utf8' }
+	);
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(result.stdout.trim(), '127.0.0.1');
+});
+
+test('parallel Playwright shards own different ports, reports, auth and results', async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	f.binary(
+		'playwright',
+		`
+		const fs = require('node:fs');
+		const env = process.env;
+		const args = process.argv.slice(2);
+		const output = args[args.indexOf('--output') + 1];
+		require('node:child_process').execFileSync('nk-wp-env', ['run', 'tests-cli', '--', 'wp', 'core', 'version']);
+		fs.mkdirSync(output, { recursive: true });
+		fs.writeFileSync(env.STORAGE_STATE_PATH, '{}');
+		fs.writeFileSync('flaky-tests/fixture.json', '{}');
+		fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify([
+			'shard', env.COMPOSE_PROJECT_NAME, args.find(arg => arg.startsWith('--shard=')),
+			output, env.STORAGE_STATE_PATH, env.NK_CHECK_ARTIFACTS
+		]) + '\\n');
+	`
+	);
+	const result = await f.start(['playwright', '--shards=2']).closed;
+	assert.equal(result.status, 0, result.output);
+	const starts = f.events().filter(([action]) => action === 'start');
+	const shards = f.events().filter(([action]) => action === 'shard');
+	const stopped = f.events().filter(([action]) => action === 'down');
+	assert.equal(new Set(starts.map((entry) => entry[2])).size, 2);
+	assert.deepEqual(shards.map((entry) => entry[2]).sort(), [
+		'--shard=1/2',
+		'--shard=2/2',
+	]);
+	for (const index of [1, 3, 4, 5]) {
+		assert.equal(new Set(shards.map((entry) => entry[index])).size, 2);
+	}
+	for (const shard of shards) {
+		assert.ok(
+			fs.existsSync(path.join(shard[5], 'flaky-tests/fixture.json'))
+		);
+		assert.equal(fs.existsSync(shard[4]), false);
+	}
+	assert.deepEqual(
+		stopped.map((entry) => entry[1]).sort(),
+		starts.map((entry) => entry[1]).sort()
+	);
+	assert.deepEqual(fs.readdirSync(f.tmp), []);
+});

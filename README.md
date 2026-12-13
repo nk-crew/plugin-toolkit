@@ -146,3 +146,96 @@ helper that inspects it.
 
 `nk-worktree-setup` prepares a fresh checkout: submodules, npm, composer, and a
 running environment.
+
+## Local checks
+
+Use Node 22 on macOS or Linux. The checks that start WordPress use the
+consumer's `@wordpress/env` 12.2 or later with Docker and MariaDB.
+
+```bash
+npx nk-check phpunit -- --filter Test_Example
+npx nk-check playwright -- --project chromium gallery.spec.js
+npx nk-check playwright --shards=2
+npx nk-check phpcs --host
+npx nk-check run -- npm run lint:js
+```
+
+Add the commands you use to the plugin's npm scripts. PHPUnit runs the
+configured main plugin's `vendor/bin/phpunit -c phpunit.xml.dist`. Playwright
+uses `tests/e2e/playwright.config.js` by default. Give `--config <file>` before
+the separator to select another config. Put test paths and runner options
+after `--`. `--list` collects tests without starting WordPress. With two shards, each
+list has its own report directory. Playwright uses one worker per site, with
+one site by default. `--shards=2` assigns tests
+using Playwright's own sharding and starts a different site for each shard.
+Keep the existing full CI and release commands.
+
+Group sequential commands under `nk-check test` to share startup and the
+test database within that invocation:
+
+```bash
+npx nk-check test -- sh -ec 'nk-check phpunit && nk-check playwright'
+```
+
+The check takes the root and `env.tests` settings from `.wp-env.json` and
+`.wp-env.override.json`. Core and PHP selections from `WP_ENV_CORE` and
+`WP_ENV_PHP_VERSION` still apply. The test site starts on an allocated port
+with its own database, uploads and WordPress state. Lifecycle scripts run
+from the checkout. Use `nk-wp-env run … tests-cli -- wp …` in helpers that
+need the active site's container. Direct Docker lookups of a service named
+`tests-cli` are specific to the two-site manual environment.
+
+In a test command group, `nk-wp-env start` reuses the already started site.
+Nested PHPUnit, Playwright and Docker PHPCS commands take turns on the
+shared database. Separate groups use separate sites. Playwright puts
+results and reports under `artifacts/toolkit-*`. It runs from a private
+working directory with links to checkout files, so relative fixture reads
+still work and reporters with relative paths can write independently.
+The temporary auth state and site are removed when the group ends, including
+on failure and interruption. Manual `env:start` and its data belong to
+their own environment.
+
+Local commands wait for one of two machine-wide slots. The slots listen on
+loopback ports 46170 and 46171 for the lifetime of the check. Nested commands
+share the parent's slot. CI jobs manage their own capacity. If Oner is
+installed at `~/work/oner`, the runner also honors its memory gate. Set
+`NK_DEVSERVER_GATE` to the path to `devservers.mjs` for another installation.
+
+Each checkout runs one check group at a time. A two-shard group shares that
+checkout's turn and takes one machine slot per site. This keeps dependency
+installs from racing with another check in the same checkout. Playground
+runs independently and binds its browser endpoint to loopback.
+
+Host PHPCS is opt-in. Set `nkPluginToolkit.hostPhp` to the Docker PHP minor
+version, for example `"8.3"`, when `.wp-env.json` leaves it implicit. The
+host PHP minor and installed Composer packages must match, and Composer must
+confirm the lock file and platform requirements. Otherwise the command uses
+Docker, using Composer install before lint. The Composer script defaults to
+`lint`.
+Set `nkPluginToolkit.phpcsScript` if the plugin uses a different script.
+
+## Playground
+
+Install `@wp-playground/cli` as a development dependency, then use
+`"play": "nk-check play"` as an npm script. Build the plugin assets and
+prepare bundled dependencies before starting it. Playground mounts the
+actual checkout and activates the main plugin. When a plugin has a separate
+dependency, a nonstandard source directory, or multiple PHP entry points,
+give its mount and activation order explicitly in `package.json`:
+
+```json
+{
+  "nkPluginToolkit": {
+    "playgroundPlugins": {
+      "my-core/core.php": "./core-plugin",
+      "my-plugin/main.php": "./src"
+    }
+  }
+}
+```
+
+For Pro plugins that load a bundled core themselves, mount the Pro plugin's
+directory containing that core and list just the Pro entry point. Use
+`npm run play -- --port 9400 -- --wp 7.0` to choose a port and WordPress
+version. Press Ctrl-C to stop the server. Playground uses SQLite for visual
+QA. Run MariaDB checks for database behavior and the full test suite.

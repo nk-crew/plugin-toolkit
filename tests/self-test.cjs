@@ -445,6 +445,63 @@ check('an explicit overrides.reporter still wins', () => {
 	);
 });
 
+check('explicit Playwright paths stay separate inside runs and lists', () => {
+	const key = 'NK_CHECK_ARTIFACTS';
+	const before = process.env[key];
+	process.env[key] = '/isolated/shard-1';
+	try {
+		const config = buildPlaywrightConfig(false, {
+			overrides: {
+				reporter: [
+					['json', { outputFile: 'json/results.xml' }],
+					['junit', { outputFile: 'junit/results.xml' }],
+					['html', { outputFolder: '/checkout/external' }],
+				],
+			},
+		});
+		assert.deepEqual(config.reporter, [
+			[
+				'json',
+				{
+					outputFile:
+						'/isolated/shard-1/reports/json/0/json/results.xml',
+				},
+			],
+			[
+				'junit',
+				{
+					outputFile:
+						'/isolated/shard-1/reports/junit/1/junit/results.xml',
+				},
+			],
+			[
+				'html',
+				{ outputFolder: '/isolated/shard-1/reports/html/2/external' },
+			],
+		]);
+	} finally {
+		if (before === undefined) {
+			delete process.env[key];
+		} else {
+			process.env[key] = before;
+		}
+	}
+});
+
+check('an owned WordPress site disables Playwright webServer', () => {
+	const previous = process.env.NK_CHECK_WP_CONFIG;
+	process.env.NK_CHECK_WP_CONFIG = '/isolated/wp-env.json';
+	try {
+		assert.equal(buildPlaywrightConfig(false).webServer, undefined);
+	} finally {
+		if (previous === undefined) {
+			delete process.env.NK_CHECK_WP_CONFIG;
+		} else {
+			process.env.NK_CHECK_WP_CONFIG = previous;
+		}
+	}
+});
+
 check('navigations are bounded, not left to the per-test budget', () => {
 	const { use } = buildPlaywrightConfig(true);
 

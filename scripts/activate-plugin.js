@@ -25,7 +25,8 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { findProjectRoot } = require('./env-ports.js');
 
-const CONTAINERS = ['cli', 'tests-cli'];
+const isolatedConfig = process.env.NK_CHECK_WP_CONFIG;
+const CONTAINERS = isolatedConfig ? ['cli'] : ['cli', 'tests-cli'];
 
 // A freshly created environment can still be finishing its database setup when
 // this runs, so give it a few tries before calling it a failure.
@@ -81,11 +82,16 @@ const wpEnvBin = fs.existsSync(localBin) ? localBin : 'wp-env';
  * @return {{ status: number, output: string }} The result.
  */
 function wpCli(container, args) {
-	const result = spawnSync(wpEnvBin, ['run', container, 'wp', ...args], {
-		cwd: projectRoot,
-		encoding: 'utf-8',
-		shell: process.platform === 'win32',
-	});
+	const config = isolatedConfig ? ['--config', isolatedConfig] : [];
+	const result = spawnSync(
+		wpEnvBin,
+		[...config, 'run', container, 'wp', ...args],
+		{
+			cwd: projectRoot,
+			encoding: 'utf-8',
+			shell: process.platform === 'win32',
+		}
+	);
 
 	const stdout = result.stdout || '';
 	const stderr = result.stderr || '';
