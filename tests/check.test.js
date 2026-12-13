@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { once } = require('node:events');
+const { getEventListeners, once } = require('node:events');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
@@ -217,7 +217,7 @@ test('a different service on the coordination port fails with a diagnostic', asy
 	);
 });
 
-test('a checkout waiter acquires the port after rapid successive handoffs', async (t) => {
+test('a checkout waiter survives rapid handoffs and releases abort listeners', async (t) => {
 	let handoffs = 5;
 	function departingOwner(port) {
 		const server = net.createServer((socket) => {
@@ -239,12 +239,14 @@ test('a checkout waiter acquires the port after rapid successive handoffs', asyn
 	const owner = departingOwner(0);
 	await once(owner, 'listening');
 	const { port } = owner.address();
+	const signal = AbortSignal.timeout(5000);
 	const release = await acquire(
 		[port],
-		AbortSignal.timeout(5000),
+		signal,
 		'Waiting for checks in this checkout to finish.'
 	);
 	t.after(release);
+	assert.equal(getEventListeners(signal, 'abort').length, 0);
 });
 
 test('a different service that keeps resetting connections is rejected', async (t) => {

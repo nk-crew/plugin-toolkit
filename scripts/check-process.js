@@ -94,14 +94,14 @@ function listen(port) {
 }
 
 async function probeCheckOwner(port, signal) {
+	signal.throwIfAborted();
 	const owner = await new Promise((resolve) => {
-		const socket = net.createConnection({
-			host: '127.0.0.1',
-			port,
-			signal,
-		});
+		const socket = net.createConnection({ host: '127.0.0.1', port });
+		// Node 22 keeps the connection's built-in abort listener after close.
+		const abort = () => socket.destroy();
+		signal.addEventListener('abort', abort, { once: true });
 		let signature = '';
-		let reset = false;
+		let connectionError;
 		socket.setEncoding('utf8');
 		socket.setTimeout(OWNER_PROBE_TIMEOUT_MS, () => socket.destroy());
 		socket.on('data', (data) => {
@@ -110,20 +110,24 @@ async function probeCheckOwner(port, signal) {
 				socket.destroy();
 			}
 		});
-		socket.on('error', (error) => {
-			if (error.code === 'ECONNREFUSED') {
-				// The check released its lease between bind and connect.
-				resolve(true);
-			}
-			reset = error.code === 'ECONNRESET';
+		socket.once('error', (error) => {
+			connectionError = error.code;
 		});
 		socket.once('close', () => {
-			if (signature === OWNER_SIGNATURE) {
+			signal.removeEventListener('abort', abort);
+			// The port can become free between bind and connect.
+			if (
+				connectionError === 'ECONNREFUSED' ||
+				signature === OWNER_SIGNATURE
+			) {
 				resolve(true);
 				return;
 			}
 			resolve(
-				reset && OWNER_SIGNATURE.startsWith(signature) ? null : false
+				connectionError === 'ECONNRESET' &&
+					OWNER_SIGNATURE.startsWith(signature)
+					? null
+					: false
 			);
 		});
 	});
