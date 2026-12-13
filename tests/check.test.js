@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
+const { acquire } = require('../scripts/check-process.js');
 
 const scripts = path.join(__dirname, '../scripts');
 const node = process.execPath;
@@ -212,6 +213,33 @@ test('a different service on the coordination port fails with a diagnostic', asy
 	assert.equal(outcome.status, 1, outcome.output);
 	assert.match(
 		outcome.output,
+		new RegExp(`coordination port ${port} is held by another service`)
+	);
+});
+
+test('a checkout waiter acquires the port after a reset during handoff', async (t) => {
+	const owner = net.createServer((socket) => {
+		owner.close();
+		socket.resetAndDestroy();
+	});
+	await new Promise((resolve) => owner.listen(0, '127.0.0.1', resolve));
+	t.after(() => owner.close());
+	const { port } = owner.address();
+	const release = await acquire(
+		[port],
+		AbortSignal.timeout(5000),
+		'Waiting for checks in this checkout to finish.'
+	);
+	t.after(release);
+});
+
+test('a different service that keeps resetting connections is rejected', async (t) => {
+	const server = net.createServer((socket) => socket.resetAndDestroy());
+	await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+	t.after(() => server.close());
+	const { port } = server.address();
+	await assert.rejects(
+		acquire([port], AbortSignal.timeout(5000), 'Unexpected wait'),
 		new RegExp(`coordination port ${port} is held by another service`)
 	);
 });
