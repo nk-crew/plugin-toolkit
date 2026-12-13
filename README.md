@@ -200,11 +200,18 @@ share the parent's slot. CI jobs manage their own capacity. If Oner is
 installed at `~/work/oner`, the runner also honors its memory gate. Set
 `NK_DEVSERVER_GATE` to the path to `devservers.mjs` for another installation.
 
+Each checkout runs one check group at a time. A two-shard group shares that
+checkout's turn and takes one machine slot per site. This keeps dependency
+installs from racing with another check in the same checkout. Playground
+runs independently and binds its browser endpoint to loopback.
+
 Host PHPCS is opt-in. Set `nkPluginToolkit.hostPhp` to the Docker PHP minor
 version, for example `"8.3"`, when `.wp-env.json` leaves it implicit. The
 host PHP minor and installed Composer packages must match, and Composer must
-confirm the lock file and platform requirements. Otherwise the command runs
-Composer install and lint in Docker. The Composer script defaults to `lint`.
+confirm the lock file and platform requirements. Otherwise the command uses
+Docker. Docker checks the Composer platform and installs dependencies when
+the locked packages are missing or outdated. The Composer script defaults
+to `lint`.
 Set `nkPluginToolkit.phpcsScript` if the plugin uses a different script.
 
 ## Playground

@@ -20,7 +20,8 @@ if (config) {
 	const project = fs.realpathSync(findProjectRoot());
 	if (
 		!fs.existsSync(config) ||
-		(project !== root && cwd !== process.env.NK_CHECK_WORKDIR)
+		(project !== root &&
+			fs.realpathSync(cwd) !== process.env.NK_CHECK_WORKDIR)
 	) {
 		console.error('The isolated site is unavailable from this checkout.');
 		process.exit(1);

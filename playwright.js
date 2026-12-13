@@ -56,7 +56,7 @@ function createPlaywrightConfig({
 	// `[['list']]` and `'list'` the same.
 	const defaultReporters = process.env.CI ? [['github']] : [['list']];
 
-	return {
+	const config = {
 		// `overrides.reporter` still wins, via the spread at the end.
 		reporter: [...defaultReporters, ...reporters.map(toReporterEntry)],
 		forbidOnly: !!process.env.CI,
@@ -138,6 +138,29 @@ function createPlaywrightConfig({
 		...overrides,
 		...(isolated && { webServer: undefined }),
 	};
+	const artifacts = process.env.NK_CHECK_ARTIFACTS;
+	if (isolated && artifacts && Array.isArray(config.reporter)) {
+		config.reporter = config.reporter.map((entry) => {
+			const [name, options] = toReporterEntry(entry);
+			if (
+				!['json', 'junit', 'blob'].includes(name) ||
+				!options?.outputFile
+			) {
+				return entry;
+			}
+			return [
+				name,
+				{
+					...options,
+					outputFile: path.join(
+						artifacts,
+						path.basename(options.outputFile)
+					),
+				},
+			];
+		});
+	}
+	return config;
 }
 
 module.exports = { createPlaywrightConfig };

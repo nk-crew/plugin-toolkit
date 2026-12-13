@@ -7,7 +7,7 @@ const repositories = [
 	['WordPress-PHPUnit', 'https://github.com/WordPress/wordpress-develop.git'],
 ];
 
-async function seedRepositories(cache, workdir, signal) {
+async function seedRepositories(cache, workdir, signal, env) {
 	for (const [name] of repositories) {
 		const reference = path.join(cache, name);
 		if (!fs.existsSync(reference)) {
@@ -21,6 +21,7 @@ async function seedRepositories(cache, workdir, signal) {
 			});
 			await requireSuccess('git', ['reset', '--hard', 'HEAD'], {
 				cwd: repository,
+				env,
 				signal,
 				capture: true,
 			});
@@ -34,7 +35,7 @@ async function seedRepositories(cache, workdir, signal) {
 	}
 }
 
-async function cacheRepositories(cache, workdir, signal) {
+async function cacheRepositories(cache, workdir, signal, env) {
 	for (const [name, url] of repositories) {
 		const target = path.join(cache, name);
 		const repository = path.join(workdir, name);
@@ -51,6 +52,7 @@ async function cacheRepositories(cache, workdir, signal) {
 				['remote', 'get-url', 'origin'],
 				{
 					cwd: repository,
+					env,
 					signal,
 					capture: true,
 				}
@@ -59,7 +61,7 @@ async function cacheRepositories(cache, workdir, signal) {
 				continue;
 			}
 			fs.mkdirSync(cache, { recursive: true });
-			temporary = fs.mkdtempSync(path.join(cache, '.incoming-'));
+			temporary = fs.mkdtempSync(path.join(workdir, '.incoming-'));
 			// Cache Git metadata only. wp-env writes DB credentials and site
 			// addresses into untracked wp-config.php and wp-tests-config.php.
 			fs.cpSync(

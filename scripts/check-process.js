@@ -22,17 +22,16 @@ function command(bin, args, { cwd, env, signal, capture = false } = {}) {
 			stdout += data;
 		});
 		const stop = (name) => {
-			if (!child.pid) {
-				return;
-			}
-			try {
-				process.kill(group ? -child.pid : child.pid, name);
-			} catch (error) {
-				if (error.code !== 'ESRCH') {
-					throw error;
-				}
+			if (child.pid) {
+				signalProcess(group ? -child.pid : child.pid, name);
 			}
 		};
+		const report = (active) => {
+			if (group && child.pid && process.connected) {
+				process.send({ group: child.pid, active }, () => {});
+			}
+		};
+		report(true);
 		let deadline;
 		const abort = () => {
 			stop('SIGTERM');
@@ -42,6 +41,7 @@ function command(bin, args, { cwd, env, signal, capture = false } = {}) {
 		signal?.addEventListener('abort', abort, { once: true });
 		child.once('error', reject);
 		child.once('close', (status, received) => {
+			report(false);
 			signal?.removeEventListener('abort', abort);
 			clearTimeout(deadline);
 			if (signal?.aborted) {
@@ -56,6 +56,16 @@ function command(bin, args, { cwd, env, signal, capture = false } = {}) {
 			});
 		});
 	});
+}
+
+function signalProcess(pid, name) {
+	try {
+		process.kill(pid, name);
+	} catch (error) {
+		if (error.code !== 'ESRCH') {
+			throw error;
+		}
+	}
 }
 
 async function requireSuccess(bin, args, options) {
@@ -174,4 +184,5 @@ module.exports = {
 	localSlot,
 	requireSuccess,
 	reserveSitePort,
+	signalProcess,
 };

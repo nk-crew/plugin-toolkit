@@ -2,6 +2,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const { requireSuccess, reserveSitePort } = require('./check-process.js');
 const { cacheRepositories, seedRepositories } = require('./check-sources.js');
 
@@ -37,10 +38,10 @@ function siteConfig(root) {
 		...tests,
 		...testsOverride,
 		config: {
-			WP_DEBUG: false,
-			SCRIPT_DEBUG: false,
 			...base.config,
 			...override.config,
+			WP_DEBUG: false,
+			SCRIPT_DEBUG: false,
 			...tests?.config,
 			...testsOverride?.config,
 		},
@@ -108,7 +109,17 @@ function isolatedConfig(root, folder, input) {
 	const core = localSource(process.env.WP_ENV_CORE || config.core, root);
 	if (core) {
 		const copy = path.join(folder, 'core');
-		fs.cpSync(core, copy, { recursive: true, dereference: true });
+		const source = fs.realpathSync(core);
+		const excluded = new Set(['.git', 'node_modules', 'wp-config.php']);
+		fs.cpSync(source, copy, {
+			recursive: true,
+			filter: (entry) =>
+				!excluded.has(path.basename(entry)) &&
+				!['wp-content/uploads', 'wp-content/db.php'].includes(
+					path.relative(source, entry)
+				) &&
+				!fs.lstatSync(entry).isSymbolicLink(),
+		});
 		config.core = copy;
 	}
 	return config;
@@ -133,7 +144,7 @@ async function withSite({ root, signal, env }, work) {
 	const input = siteConfig(root);
 	const { port, release } = await reserveSitePort(signal);
 	try {
-		const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-check-'));
+		const folder = fs.mkdtempSync(path.join(env.NK_CHECK_TEMP, 'site-'));
 		return await startSite(
 			{ root, signal, env, folder, wpEnv, input, version, port },
 			work
@@ -151,10 +162,8 @@ async function startSite(
 	const configPath = path.join(folder, '.wp-env.check.json');
 	const baseURL = `http://localhost:${port}`;
 	const siteEnv = {
-		...env,
+		...composeEnv(folder, env),
 		NK_CHECK_WP_CONFIG: configPath,
-		COMPOSE_PROJECT_NAME: `nk-check-${crypto.randomUUID()}`,
-		COMPOSE_DISABLE_ENV_FILE: '1',
 		WP_ENV_HOME: wpHome,
 		WP_ENV_PORT: String(port),
 		WP_ENV_TESTS_PORT: String(port),
@@ -167,6 +176,7 @@ async function startSite(
 		}
 	}
 
+	let failure;
 	try {
 		const config = isolatedConfig(root, folder, input);
 		config.config = {
@@ -177,6 +187,19 @@ async function startSite(
 		};
 		if (config.core !== input.core) {
 			delete siteEnv.WP_ENV_CORE;
+		}
+		const gitLocals = await requireSuccess(
+			'git',
+			['rev-parse', '--local-env-vars'],
+			{
+				cwd: root,
+				env: siteEnv,
+				signal,
+				capture: true,
+			}
+		);
+		for (const variable of gitLocals.split('\n')) {
+			delete siteEnv[variable];
 		}
 		fs.writeFileSync(configPath, JSON.stringify(config));
 		const cache = path.join(
@@ -190,37 +213,90 @@ async function startSite(
 			.update(configPath)
 			.digest('hex');
 		const workdir = path.join(wpHome, digest);
-		if (!process.env.CI) {
+		const selectedCore = env.WP_ENV_CORE || input.core;
+		const sources = [
+			...(input.plugins || []),
+			...(input.themes || []),
+			...Object.values(input.mappings),
+		];
+		// Different repos can have the same wp-env basename.
+		const reuseSources =
+			!env.CI &&
+			(!selectedCore ||
+				/^WordPress\/WordPress(?:#.+)?$/.test(selectedCore)) &&
+			sources.every((source) => localSource(source, root));
+		if (reuseSources) {
 			fs.mkdirSync(workdir, { recursive: true });
-			await seedRepositories(cache, workdir, signal);
+			await seedRepositories(cache, workdir, signal, siteEnv);
 		}
 		await requireSuccess(wpEnv, ['start', '--config', configPath], {
 			cwd: root,
 			env: siteEnv,
 			signal,
 		});
-		const result = await fetch(`${baseURL}/wp-login.php`, {
-			signal: AbortSignal.any
-				? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
-				: signal,
-		});
-		if (!result.ok) {
-			await result.body?.cancel();
-			throw new Error(
-				`WordPress readiness returned HTTP ${result.status}.`
-			);
-		}
-		await result.body?.cancel();
-		if (!process.env.CI) {
-			await cacheRepositories(cache, workdir, signal);
+		await waitForSite(baseURL, signal);
+		if (reuseSources) {
+			await cacheRepositories(cache, workdir, signal, siteEnv);
 		}
 		return await work(siteEnv, folder);
+	} catch (error) {
+		failure = error;
+		throw error;
 	} finally {
-		await cleanupSite({ folder, root, wpHome, siteEnv });
+		await cleanupSite(folder, root, env).catch((error) => {
+			if (!failure) {
+				throw error;
+			}
+			console.error(error.message);
+		});
 	}
 }
 
-async function cleanupSite({ folder, root, wpHome, siteEnv }) {
+async function waitForSite(url, signal) {
+	const ready = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+	let last;
+	while (!ready.aborted) {
+		try {
+			const response = await fetch(`${url}/wp-login.php`, {
+				signal: ready,
+			});
+			await response.body?.cancel();
+			if (response.ok) {
+				return;
+			}
+			last = new Error(
+				`WordPress readiness returned HTTP ${response.status}.`
+			);
+		} catch (error) {
+			last = error;
+		}
+		await delay(250, undefined, { signal: ready }).catch(() => {});
+	}
+	signal.throwIfAborted();
+	throw new Error('The isolated WordPress site did not become ready.', {
+		cause: last,
+	});
+}
+
+function composeEnv(folder, env) {
+	const id = crypto
+		.createHash('sha256')
+		.update(folder)
+		.digest('hex')
+		.slice(0, 24);
+	const result = {
+		...env,
+		COMPOSE_PROJECT_NAME: `nk-check-${id}`,
+		COMPOSE_DISABLE_ENV_FILE: '1',
+	};
+	delete result.COMPOSE_FILE;
+	delete result.COMPOSE_ENV_FILES;
+	return result;
+}
+
+async function cleanupSite(folder, root, env) {
+	const wpHome = path.join(folder, 'wp-env');
+	const siteEnv = { ...composeEnv(folder, env), WP_ENV_HOME: wpHome };
 	// Avoid wp-env destroy, which also removes shared base images.
 	const entries = fs.existsSync(wpHome) ? fs.readdirSync(wpHome) : [];
 	for (const entry of entries) {
@@ -252,4 +328,25 @@ async function cleanupSite({ folder, root, wpHome, siteEnv }) {
 	fs.rmSync(folder, { recursive: true, force: true });
 }
 
-module.exports = { localBin, localSource, readJson, siteConfig, withSite };
+async function cleanupChecks(directory, root) {
+	const entries = fs.readdirSync(directory, { withFileTypes: true });
+	for (const entry of entries) {
+		if (entry.isDirectory() && entry.name.startsWith('site-')) {
+			await cleanupSite(
+				path.join(directory, entry.name),
+				root,
+				process.env
+			);
+		}
+	}
+	fs.rmSync(directory, { recursive: true, force: true });
+}
+
+module.exports = {
+	cleanupChecks,
+	localBin,
+	localSource,
+	readJson,
+	siteConfig,
+	withSite,
+};

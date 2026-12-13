@@ -5,8 +5,13 @@ const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { acquire, localSlot, requireSuccess } = require('./check-process.js');
-const { readJson, withSite } = require('./check-site.js');
+const {
+	acquire,
+	localSlot,
+	requireSuccess,
+	signalProcess,
+} = require('./check-process.js');
+const { cleanupChecks, readJson, withSite } = require('./check-site.js');
 const {
 	runPHPCS,
 	runPHPUnit,
@@ -112,7 +117,7 @@ function checkoutContext() {
 	if (env.NK_CHECK_OWNER) {
 		if (
 			env.NK_CHECK_ROOT !== root &&
-			env.NK_CHECK_WORKDIR !== process.cwd()
+			env.NK_CHECK_WORKDIR !== fs.realpathSync(process.cwd())
 		) {
 			throw new Error(
 				'Run checks for another checkout from a separate terminal.'
@@ -169,64 +174,92 @@ async function run(options, signal) {
 				NK_CHECK_ROOT: root,
 				NK_CHECK_OWNER: String(process.pid),
 			};
-	if (options.shards === 2) {
-		const shards = await Promise.allSettled(
-			[1, 2].map((index) =>
-				admit((site) =>
-					site((siteEnv, folder) =>
-						runPlaywright(
-							context,
-							siteEnv,
-							options,
-							[`--shard=${index}/2`],
-							folder
+	const releaseCheckout =
+		nested || options.name === 'play'
+			? () => {}
+			: await acquire(
+					[
+						32000 +
+							(createHash('sha256')
+								.update(root)
+								.digest()
+								.readUInt16BE() %
+								6000),
+					],
+					signal,
+					'Waiting for checks in this checkout to finish.'
+				);
+	try {
+		if (options.shards === 2) {
+			const shards = await Promise.allSettled(
+				[1, 2].map((index) =>
+					admit((site) =>
+						site((siteEnv, folder) =>
+							runPlaywright(
+								context,
+								siteEnv,
+								options,
+								[`--shard=${index}/2`],
+								folder
+							)
 						)
 					)
 				)
-			)
-		);
-		const failure = shards.find((shard) => shard.status === 'rejected');
-		if (failure) {
-			throw failure.reason;
+			);
+			const failure = shards.find((shard) => shard.status === 'rejected');
+			if (failure) {
+				throw failure.reason;
+			}
+			return;
 		}
-		return;
-	}
-	await admit(async (site) => {
-		const [bin, ...args] = options.forward;
-		switch (options.name) {
-			case 'run':
-				return requireSuccess(bin, args, {
-					cwd: root,
-					env: scoped,
-					signal,
-				});
-			case 'test':
-				return site((siteEnv) =>
-					requireSuccess(bin, args, {
+		await admit(async (site) => {
+			const [bin, ...args] = options.forward;
+			switch (options.name) {
+				case 'run':
+					return requireSuccess(bin, args, {
 						cwd: root,
-						env: siteEnv,
+						env: scoped,
 						signal,
-					})
-				);
-			case 'phpunit':
-				return site(
-					(siteEnv) => runPHPUnit(context, siteEnv, options.forward),
-					true
-				);
-			case 'playwright':
-				return site(
-					(siteEnv, folder) =>
-						runPlaywright(context, siteEnv, options, [], folder),
-					true
-				);
-			case 'phpcs':
-				return runPHPCS({ ...context, env: scoped }, options, (work) =>
-					site(work, true)
-				);
-			case 'play':
-				return runPlayground({ ...context, env: scoped }, options);
-		}
-	});
+					});
+				case 'test':
+					return site((siteEnv) =>
+						requireSuccess(bin, args, {
+							cwd: root,
+							env: siteEnv,
+							signal,
+						})
+					);
+				case 'phpunit':
+					return site(
+						(siteEnv) =>
+							runPHPUnit(context, siteEnv, options.forward),
+						true
+					);
+				case 'playwright':
+					return site(
+						(siteEnv, folder) =>
+							runPlaywright(
+								context,
+								siteEnv,
+								options,
+								[],
+								folder
+							),
+						true
+					);
+				case 'phpcs':
+					return runPHPCS(
+						{ ...context, env: scoped },
+						options,
+						(work) => site(work, true)
+					);
+				case 'play':
+					return runPlayground({ ...context, env: scoped }, options);
+			}
+		});
+	} finally {
+		releaseCheckout();
+	}
 
 	async function admit(work) {
 		const release = nested
@@ -271,8 +304,21 @@ async function run(options, signal) {
 }
 
 function supervise() {
+	const root = fs.realpathSync(findProjectRoot());
+	const directory = fs.realpathSync(
+		fs.mkdtempSync(path.join(os.tmpdir(), 'nk-check-'))
+	);
+	const activeGroups = new Set();
 	const child = fork(__filename, process.argv.slice(2), {
 		stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
+		env: { ...process.env, NK_CHECK_TEMP: directory },
+	});
+	child.on('message', ({ group, active }) => {
+		if (active) {
+			activeGroups.add(group);
+		} else {
+			activeGroups.delete(group);
+		}
 	});
 	for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 		process.on(name, () => {
@@ -285,8 +331,17 @@ function supervise() {
 		console.error(error.message);
 		process.exitCode = 1;
 	});
-	child.once('exit', (code, signal) => {
+	child.once('close', async (code, signal) => {
 		process.exitCode = code ?? 128 + (os.constants.signals[signal] || 1);
+		try {
+			for (const pid of activeGroups) {
+				signalProcess(-pid, 'SIGKILL');
+			}
+			await cleanupChecks(directory, root);
+		} catch (error) {
+			console.error(error.message);
+			process.exitCode ||= 1;
+		}
 	});
 }
 

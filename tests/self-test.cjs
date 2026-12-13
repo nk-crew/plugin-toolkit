@@ -445,6 +445,35 @@ check('an explicit overrides.reporter still wins', () => {
 	);
 });
 
+check(
+	'explicit Playwright reporter files stay inside the shard artifacts',
+	() => {
+		const keys = ['NK_CHECK_WP_CONFIG', 'NK_CHECK_ARTIFACTS'];
+		const before = keys.map((key) => process.env[key]);
+		process.env.NK_CHECK_WP_CONFIG = '/isolated/wp-env.json';
+		process.env.NK_CHECK_ARTIFACTS = '/isolated/shard-1';
+		try {
+			const config = buildPlaywrightConfig(false, {
+				overrides: {
+					reporter: [['json', { outputFile: 'reports/shared.json' }]],
+				},
+			});
+			assert.deepEqual(config.reporter, [
+				['json', { outputFile: '/isolated/shard-1/shared.json' }],
+			]);
+			assert.equal(config.webServer, undefined);
+		} finally {
+			for (const [index, key] of keys.entries()) {
+				if (before[index] === undefined) {
+					delete process.env[key];
+				} else {
+					process.env[key] = before[index];
+				}
+			}
+		}
+	}
+);
+
 check('navigations are bounded, not left to the per-test budget', () => {
 	const { use } = buildPlaywrightConfig(true);
 

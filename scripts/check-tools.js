@@ -1,5 +1,4 @@
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const {
 	availablePort,
@@ -133,11 +132,32 @@ async function runPHPCS(context, args, withSite) {
 		];
 		const wpEnv = localBin(root, 'wp-env');
 		const options = { cwd: root, env: siteEnv, signal };
-		await requireSuccess(
-			wpEnv,
-			[...commandArgs, 'install', '--no-interaction'],
-			options
-		);
+		if (
+			fs.existsSync(path.join(root, 'vendor/bin/phpcs')) &&
+			composerMatchesLock(root)
+		) {
+			await requireSuccess(
+				wpEnv,
+				[
+					...commandArgs,
+					'validate',
+					'--no-check-publish',
+					'--no-check-all',
+				],
+				options
+			);
+			await requireSuccess(
+				wpEnv,
+				[...commandArgs, 'check-platform-reqs'],
+				options
+			);
+		} else {
+			await requireSuccess(
+				wpEnv,
+				[...commandArgs, 'install', '--no-interaction'],
+				options
+			);
+		}
 		await requireSuccess(
 			wpEnv,
 			[...commandArgs, 'run-script', script, '--', ...args.forward],
@@ -191,7 +211,7 @@ function playgroundPlugins(root, toolkit) {
 
 async function runPlayground({ root, toolkit, signal, env }, args) {
 	const plugins = playgroundPlugins(root, toolkit);
-	const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-play-'));
+	const directory = fs.mkdtempSync(path.join(env.NK_CHECK_TEMP, 'play-'));
 	try {
 		const mounts = new Map(
 			plugins.map(([file, source]) => [path.dirname(file), source])
@@ -210,8 +230,11 @@ async function runPlayground({ root, toolkit, signal, env }, args) {
 		);
 		const port = args.port || (await availablePort());
 		await requireSuccess(
-			localBin(root, 'wp-playground-cli'),
+			process.execPath,
 			[
+				'--require',
+				path.join(__dirname, 'playground-loopback.js'),
+				localBin(root, 'wp-playground-cli'),
 				'server',
 				'--port',
 				String(port),
@@ -274,7 +297,9 @@ async function runPlaywright(context, env, args, shard, temporary) {
 	const parent = path.join(root, 'artifacts');
 	fs.mkdirSync(parent, { recursive: true });
 	const artifacts = fs.mkdtempSync(path.join(parent, 'toolkit-'));
-	const workdir = fs.mkdtempSync(path.join(temporary, 'playwright-'));
+	const workdir = fs.realpathSync(
+		fs.mkdtempSync(path.join(temporary, 'playwright-'))
+	);
 	const auth = path.join(workdir, 'auth');
 	fs.mkdirSync(auth);
 
