@@ -44,7 +44,8 @@ function createPlaywrightConfig({
 	reporters = [],
 	overrides = {},
 }) {
-	const { testsPort } = getPorts({ claim: true });
+	const isolated = Boolean(process.env.NK_CHECK_WP_CONFIG);
+	const { testsPort } = getPorts({ claim: !isolated });
 	const baseURL = process.env.WP_BASE_URL || `http://localhost:${testsPort}`;
 
 	// `@wordpress/e2e-test-utils-playwright` reads this from the environment
@@ -135,6 +136,7 @@ function createPlaywrightConfig({
 			},
 		],
 		...overrides,
+		...(isolated && { webServer: undefined }),
 	};
 }
 

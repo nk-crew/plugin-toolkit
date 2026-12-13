@@ -1,0 +1,340 @@
+#!/usr/bin/env node
+
+const { fork } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { acquire, localSlot, requireSuccess } = require('./check-process.js');
+const { readJson, withSite } = require('./check-site.js');
+const {
+	runPHPCS,
+	runPHPUnit,
+	runPlayground,
+	runPlaywright,
+} = require('./check-tools.js');
+const { findProjectRoot } = require('./env-ports.js');
+
+const HELP = `Usage:
+  nk-check run -- <command> [args...]
+  nk-check test -- <command> [args...]
+  nk-check phpunit -- [PHPUnit args...]
+  nk-check playwright [--config <file>] [--shards=2] -- [Playwright args...]
+  nk-check phpcs [--host] -- [PHPCS args...]
+  nk-check play [--port <port>] -- [--wp <version>] [--php <version>]`;
+
+function parse([name, ...args]) {
+	const allowed = {
+		run: [],
+		test: [],
+		phpunit: [],
+		playwright: ['config', 'shards'],
+		phpcs: ['host'],
+		play: ['port'],
+	};
+	if (!Object.hasOwn(allowed, name)) {
+		throw new Error(HELP);
+	}
+	const options = { name, shards: 1, forward: [] };
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index];
+		if (arg === '--') {
+			options.forward = args.slice(index + 1);
+			break;
+		}
+		const [, key, inline] = /^--([a-z]+)(?:=(.*))?$/.exec(arg) || [];
+		if (!allowed[name].includes(key)) {
+			throw new Error(`Unexpected argument "${arg}".\n${HELP}`);
+		}
+		if (key === 'host' && inline === undefined) {
+			options.host = true;
+			continue;
+		}
+		const value = inline ?? args[++index];
+		if (!value || value.startsWith('--')) {
+			throw new Error(`Missing value for --${key}.`);
+		}
+		options[key] = value;
+	}
+	if (options.shards === '2') {
+		options.shards = 2;
+	} else if (options.shards !== '1' && options.shards !== 1) {
+		throw new Error('Use one or two Playwright shards.');
+	} else {
+		options.shards = 1;
+	}
+
+	if (name === 'play') {
+		if (
+			options.port &&
+			(!/^\d+$/.test(options.port) ||
+				Number(options.port) > 65535 ||
+				Number(options.port) < 1)
+		) {
+			throw new Error('Choose a Playground port from 1 to 65535.');
+		}
+		for (let index = 0; index < options.forward.length; index += 2) {
+			const key = options.forward[index];
+			const value = options.forward[index + 1];
+			if (
+				!['--wp', '--php'].includes(key) ||
+				!value ||
+				value.startsWith('-')
+			) {
+				throw new Error('Playground accepts --wp and --php after --.');
+			}
+		}
+	}
+	if (['run', 'test'].includes(name) && options.forward.length === 0) {
+		throw new Error(HELP);
+	}
+	if (
+		name === 'playwright' &&
+		options.forward.some(
+			(arg) =>
+				/^--(config|output|workers|fully-parallel)(=|$)|^-[cjo]($|.)/.test(
+					arg
+				) ||
+				(options.shards === 2 &&
+					/^--(shard|ui|debug|update-snapshots)(=|$)|^-u/.test(arg))
+		)
+	) {
+		throw new Error(
+			'Use the toolkit config and shard options with one worker per site.'
+		);
+	}
+	return options;
+}
+
+function checkoutContext() {
+	const env = { ...process.env };
+	const root = fs.realpathSync(findProjectRoot());
+	if (env.NK_CHECK_OWNER) {
+		if (
+			env.NK_CHECK_ROOT !== root &&
+			env.NK_CHECK_WORKDIR !== process.cwd()
+		) {
+			throw new Error(
+				'Run checks for another checkout from a separate terminal.'
+			);
+		}
+		process.kill(Number(env.NK_CHECK_OWNER), 0);
+		if (env.NK_CHECK_WP_CONFIG && !fs.existsSync(env.NK_CHECK_WP_CONFIG)) {
+			throw new Error('The parent check site is unavailable.');
+		}
+	}
+	const checkout = env.NK_CHECK_ROOT || root;
+	const toolkit =
+		readJson(path.join(checkout, 'package.json'), {}).nkPluginToolkit || {};
+	const gate = path.join(os.homedir(), 'work/oner/bin/devservers.mjs');
+	if (!env.NK_DEVSERVER_GATE && fs.existsSync(gate)) {
+		env.NK_DEVSERVER_GATE = gate;
+	}
+	return { root: checkout, toolkit, env };
+}
+
+async function run(options, signal) {
+	const context = { ...checkoutContext(), signal };
+	const { root, env } = context;
+	const nested = Boolean(env.NK_CHECK_OWNER);
+
+	if (options.name === 'playwright' && options.forward.includes('--list')) {
+		const listEnv = {
+			...env,
+			WP_ENV_PORT: env.WP_ENV_PORT || '8888',
+			WP_ENV_TESTS_PORT: env.WP_ENV_TESTS_PORT || '8889',
+		};
+		await Promise.all(
+			Array.from({ length: options.shards }, (_, index) =>
+				runPlaywright(
+					context,
+					listEnv,
+					options,
+					options.shards === 2 ? [`--shard=${index + 1}/2`] : []
+				)
+			)
+		);
+		return;
+	}
+
+	if (nested && (options.shards > 1 || options.name === 'play')) {
+		throw new Error(
+			'Run Playground and parallel shards as top-level commands.'
+		);
+	}
+	const scoped = nested
+		? env
+		: {
+				...env,
+				NK_CHECK_ROOT: root,
+				NK_CHECK_OWNER: String(process.pid),
+			};
+	if (options.shards === 2) {
+		const shards = await Promise.allSettled(
+			[1, 2].map((index) =>
+				admit((site) =>
+					site((siteEnv, folder) =>
+						runPlaywright(
+							context,
+							siteEnv,
+							options,
+							[`--shard=${index}/2`],
+							folder
+						)
+					)
+				)
+			)
+		);
+		const failure = shards.find((shard) => shard.status === 'rejected');
+		if (failure) {
+			throw failure.reason;
+		}
+		return;
+	}
+	await admit(async (site) => {
+		const [bin, ...args] = options.forward;
+		switch (options.name) {
+			case 'run':
+				return requireSuccess(bin, args, {
+					cwd: root,
+					env: scoped,
+					signal,
+				});
+			case 'test':
+				return site((siteEnv) =>
+					requireSuccess(bin, args, {
+						cwd: root,
+						env: siteEnv,
+						signal,
+					})
+				);
+			case 'phpunit':
+				return site(
+					(siteEnv) => runPHPUnit(context, siteEnv, options.forward),
+					true
+				);
+			case 'playwright':
+				return site(
+					(siteEnv, folder) =>
+						runPlaywright(context, siteEnv, options, [], folder),
+					true
+				);
+			case 'phpcs':
+				return runPHPCS({ ...context, env: scoped }, options, (work) =>
+					site(work, true)
+				);
+			case 'play':
+				return runPlayground({ ...context, env: scoped }, options);
+		}
+	});
+
+	async function admit(work) {
+		const release = nested
+			? () => {}
+			: await localSlot(signal, root, scoped.NK_DEVSERVER_GATE);
+		try {
+			return await work(async (use, exclusive = false) => {
+				if (scoped.NK_CHECK_WP_CONFIG) {
+					const folder = path.dirname(scoped.NK_CHECK_WP_CONFIG);
+					if (!exclusive) {
+						return use(scoped, folder);
+					}
+					const port =
+						22000 +
+						(createHash('sha256')
+							.update(folder)
+							.digest()
+							.readUInt16BE() %
+							10000);
+					const free = await acquire(
+						[port],
+						signal,
+						'Waiting for the current test site to finish its check.'
+					);
+					try {
+						return await use(scoped, folder);
+					} finally {
+						free();
+					}
+				}
+				if (nested) {
+					throw new Error(
+						'Use nk-check test to provide a site for nested checks.'
+					);
+				}
+				return withSite({ root, signal, env: scoped }, use);
+			});
+		} finally {
+			release();
+		}
+	}
+}
+
+function supervise() {
+	const child = fork(__filename, process.argv.slice(2), {
+		stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
+	});
+	for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+		process.on(name, () => {
+			if (child.connected) {
+				child.send(name, () => {});
+			}
+		});
+	}
+	child.once('error', (error) => {
+		console.error(error.message);
+		process.exitCode = 1;
+	});
+	child.once('exit', (code, signal) => {
+		process.exitCode = code ?? 128 + (os.constants.signals[signal] || 1);
+	});
+}
+
+async function worker(options) {
+	const controller = new AbortController();
+	let received;
+	function abort(signal) {
+		received ||= signal;
+		controller.abort(new Error(`Check interrupted by ${signal}.`));
+	}
+	for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+		process.on(name, () => abort(name));
+	}
+	if (process.connected) {
+		process.on('message', abort);
+		process.once('disconnect', () => abort('SIGTERM'));
+	}
+	try {
+		await run(options, controller.signal);
+	} catch (error) {
+		console.error(error.message);
+		if (error.cause) {
+			console.error(error.cause.message);
+		}
+		process.exitCode = error.status || 1;
+	} finally {
+		if (received) {
+			process.exitCode = 128 + os.constants.signals[received];
+		}
+		if (process.connected) {
+			process.disconnect();
+		}
+	}
+}
+
+try {
+	const args = process.argv.slice(2);
+	if (args.length === 1 && args[0] === '--help') {
+		console.log(HELP);
+	} else {
+		const options = parse(args);
+		if (process.connected || process.env.NK_CHECK_OWNER) {
+			worker(options);
+		} else {
+			supervise();
+		}
+	}
+} catch (error) {
+	console.error(error.message);
+	process.exitCode = 1;
+}
