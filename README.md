@@ -164,8 +164,9 @@ Add the commands you use to the plugin's npm scripts. PHPUnit runs the
 configured main plugin's `vendor/bin/phpunit -c phpunit.xml.dist`. Playwright
 uses `tests/e2e/playwright.config.js` by default. Give `--config <file>` before
 the separator to select another config. Put test paths and runner options
-after `--`. `--list` collects tests without starting WordPress. Playwright
-uses one worker per site, with one site by default. `--shards=2` assigns tests
+after `--`. `--list` collects tests without starting WordPress. With two shards, each
+list has its own report directory. Playwright uses one worker per site, with
+one site by default. `--shards=2` assigns tests
 using Playwright's own sharding and starts a different site for each shard.
 Keep the existing full CI and release commands.
 
@@ -209,9 +210,8 @@ Host PHPCS is opt-in. Set `nkPluginToolkit.hostPhp` to the Docker PHP minor
 version, for example `"8.3"`, when `.wp-env.json` leaves it implicit. The
 host PHP minor and installed Composer packages must match, and Composer must
 confirm the lock file and platform requirements. Otherwise the command uses
-Docker. Docker checks the Composer platform and installs dependencies when
-the locked packages are missing or outdated. The Composer script defaults
-to `lint`.
+Docker, using Composer install before lint. The Composer script defaults to
+`lint`.
 Set `nkPluginToolkit.phpcsScript` if the plugin uses a different script.
 
 ## Playground

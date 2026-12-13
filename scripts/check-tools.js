@@ -65,11 +65,9 @@ function composerMatchesLock(root) {
 	);
 }
 
-async function canRunHostPHPCS({ root, toolkit, signal, env }) {
+async function canRunHostPHPCS({ root, toolkit, signal, env }, config) {
 	const wanted =
-		env.WP_ENV_PHP_VERSION ||
-		siteConfig(root).phpVersion ||
-		toolkit.hostPhp;
+		env.WP_ENV_PHP_VERSION || config.phpVersion || toolkit.hostPhp;
 	if (!wanted || !fs.existsSync(path.join(root, 'vendor/bin/phpcs'))) {
 		return false;
 	}
@@ -105,7 +103,15 @@ async function canRunHostPHPCS({ root, toolkit, signal, env }) {
 async function runPHPCS(context, args, withSite) {
 	const { root, toolkit, env, signal } = context;
 	const script = toolkit.phpcsScript || 'lint';
-	if (args.host && (await canRunHostPHPCS(context))) {
+	const target = pluginDirectory(toolkit);
+	const config = siteConfig(root);
+	const source = config.mappings[target];
+	const hostRoot = source ? localSource(source, root) : root;
+	if (
+		args.host &&
+		hostRoot &&
+		(await canRunHostPHPCS({ ...context, root: hostRoot }, config))
+	) {
 		console.error(
 			'Running PHPCS with compatible host PHP and locked dependencies.'
 		);
@@ -113,7 +119,7 @@ async function runPHPCS(context, args, withSite) {
 			'composer',
 			['run-script', script, '--', ...args.forward],
 			{
-				cwd: root,
+				cwd: hostRoot,
 				env,
 				signal,
 			}
@@ -132,32 +138,11 @@ async function runPHPCS(context, args, withSite) {
 		];
 		const wpEnv = localBin(root, 'wp-env');
 		const options = { cwd: root, env: siteEnv, signal };
-		if (
-			fs.existsSync(path.join(root, 'vendor/bin/phpcs')) &&
-			composerMatchesLock(root)
-		) {
-			await requireSuccess(
-				wpEnv,
-				[
-					...commandArgs,
-					'validate',
-					'--no-check-publish',
-					'--no-check-all',
-				],
-				options
-			);
-			await requireSuccess(
-				wpEnv,
-				[...commandArgs, 'check-platform-reqs'],
-				options
-			);
-		} else {
-			await requireSuccess(
-				wpEnv,
-				[...commandArgs, 'install', '--no-interaction'],
-				options
-			);
-		}
+		await requireSuccess(
+			wpEnv,
+			[...commandArgs, 'install', '--no-interaction'],
+			options
+		);
 		await requireSuccess(
 			wpEnv,
 			[...commandArgs, 'run-script', script, '--', ...args.forward],
@@ -230,11 +215,8 @@ async function runPlayground({ root, toolkit, signal, env }, args) {
 		);
 		const port = args.port || (await availablePort());
 		await requireSuccess(
-			process.execPath,
+			localBin(root, 'wp-playground-cli'),
 			[
-				'--require',
-				path.join(__dirname, 'playground-loopback.js'),
-				localBin(root, 'wp-playground-cli'),
 				'server',
 				'--port',
 				String(port),
@@ -253,6 +235,12 @@ async function runPlayground({ root, toolkit, signal, env }, args) {
 				cwd: root,
 				env: {
 					...env,
+					NODE_OPTIONS: [
+						env.NODE_OPTIONS,
+						`--require ${JSON.stringify(path.join(__dirname, 'playground-loopback.js'))}`,
+					]
+						.filter(Boolean)
+						.join(' '),
 					TMPDIR: directory,
 					TMP: directory,
 					TEMP: directory,
@@ -273,20 +261,10 @@ async function runPlaywright(context, env, args, shard, temporary) {
 		args.config || 'tests/e2e/playwright.config.js'
 	);
 	if (args.forward.includes('--list')) {
-		const listEnv = { ...env };
-		if (args.shards === 2) {
-			const suffix = shard[0].startsWith('--shard=1/')
-				? 'shard-1'
-				: 'shard-2';
-			for (const kind of ['JSON', 'JUNIT', 'BLOB']) {
-				for (const option of ['FILE', 'NAME', 'DIR']) {
-					const key = `PLAYWRIGHT_${kind}_OUTPUT_${option}`;
-					if (env[key]) {
-						listEnv[key] = `${env[key]}.${suffix}`;
-					}
-				}
-			}
-		}
+		const listEnv =
+			args.shards === 2
+				? reportEnvironment(env, createArtifacts(root))
+				: env;
 		return requireSuccess(
 			bin,
 			['test', '--config', config, ...args.forward, ...shard],
@@ -294,9 +272,7 @@ async function runPlaywright(context, env, args, shard, temporary) {
 		);
 	}
 
-	const parent = path.join(root, 'artifacts');
-	fs.mkdirSync(parent, { recursive: true });
-	const artifacts = fs.mkdtempSync(path.join(parent, 'toolkit-'));
+	const artifacts = createArtifacts(root);
 	const workdir = fs.realpathSync(
 		fs.mkdtempSync(path.join(temporary, 'playwright-'))
 	);
@@ -327,32 +303,10 @@ async function runPlaywright(context, env, args, shard, temporary) {
 	);
 
 	const playwrightEnv = {
-		...env,
+		...reportEnvironment(env, artifacts),
 		NK_CHECK_WORKDIR: workdir,
-		NK_CHECK_ARTIFACTS: artifacts,
 		STORAGE_STATE_PATH: path.join(auth, 'admin.json'),
-		PLAYWRIGHT_HTML_OUTPUT_DIR: path.join(artifacts, 'playwright-report'),
-		PLAYWRIGHT_BLOB_OUTPUT_DIR: path.join(artifacts, 'blob-report'),
 	};
-	for (const kind of ['JSON', 'JUNIT', 'BLOB']) {
-		const file = `PLAYWRIGHT_${kind}_OUTPUT_FILE`;
-		const directory = `PLAYWRIGHT_${kind}_OUTPUT_DIR`;
-		const name = `PLAYWRIGHT_${kind}_OUTPUT_NAME`;
-		if (env[file]) {
-			playwrightEnv[file] = path.join(
-				artifacts,
-				path.basename(env[file])
-			);
-		}
-		if (kind !== 'BLOB') {
-			playwrightEnv[directory] = artifacts;
-		}
-		if (env[name]) {
-			playwrightEnv[name] = path.basename(env[name]);
-		}
-	}
-
-	console.error(`Playwright artifacts: ${artifacts}`);
 	const { status } = await command(
 		bin,
 		[
@@ -373,6 +327,38 @@ async function runPlaywright(context, env, args, shard, temporary) {
 			{ status }
 		);
 	}
+}
+
+function createArtifacts(root) {
+	const directory = path.join(root, 'artifacts');
+	fs.mkdirSync(directory, { recursive: true });
+	const artifacts = fs.mkdtempSync(path.join(directory, 'toolkit-'));
+	console.error(`Playwright artifacts: ${artifacts}`);
+	return artifacts;
+}
+
+function reportEnvironment(env, artifacts) {
+	const scoped = {
+		...env,
+		NK_CHECK_ARTIFACTS: artifacts,
+		PLAYWRIGHT_HTML_OUTPUT_DIR: path.join(artifacts, 'playwright-report'),
+	};
+	for (const kind of ['JSON', 'JUNIT', 'BLOB']) {
+		const file = `PLAYWRIGHT_${kind}_OUTPUT_FILE`;
+		const directory = `PLAYWRIGHT_${kind}_OUTPUT_DIR`;
+		const name = `PLAYWRIGHT_${kind}_OUTPUT_NAME`;
+		scoped[directory] = path.join(artifacts, kind.toLowerCase());
+		if (env[file]) {
+			scoped[file] = path.join(
+				scoped[directory],
+				path.basename(env[file])
+			);
+		}
+		if (env[name]) {
+			scoped[name] = path.basename(env[name]);
+		}
+	}
+	return scoped;
 }
 
 module.exports = { runPHPCS, runPHPUnit, runPlayground, runPlaywright };

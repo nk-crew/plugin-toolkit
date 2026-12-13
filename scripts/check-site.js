@@ -111,14 +111,31 @@ function isolatedConfig(root, folder, input) {
 		const copy = path.join(folder, 'core');
 		const source = fs.realpathSync(core);
 		const excluded = new Set(['.git', 'node_modules', 'wp-config.php']);
+		function included(entry) {
+			const relative = path.relative(source, entry);
+			const parts = relative.split(path.sep);
+			return (
+				!path.isAbsolute(relative) &&
+				parts[0] !== '..' &&
+				!parts.some((part) => excluded.has(part)) &&
+				!['wp-content/uploads', 'wp-content/db.php'].includes(
+					parts.join('/')
+				)
+			);
+		}
 		fs.cpSync(source, copy, {
 			recursive: true,
-			filter: (entry) =>
-				!excluded.has(path.basename(entry)) &&
-				!['wp-content/uploads', 'wp-content/db.php'].includes(
-					path.relative(source, entry)
-				) &&
-				!fs.lstatSync(entry).isSymbolicLink(),
+			dereference: true,
+			filter: (entry) => {
+				if (!included(entry) || !fs.existsSync(entry)) {
+					return false;
+				}
+				const resolved = fs.realpathSync(entry);
+				return (
+					included(resolved) &&
+					!entry.startsWith(`${resolved}${path.sep}`)
+				);
+			},
 		});
 		config.core = copy;
 	}
@@ -253,9 +270,12 @@ async function startSite(
 }
 
 async function waitForSite(url, signal) {
-	const ready = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+	const timeout = AbortSignal.timeout(10_000);
+	const ready = AbortSignal.any
+		? AbortSignal.any([signal, timeout])
+		: timeout;
 	let last;
-	while (!ready.aborted) {
+	while (!ready.aborted && !signal.aborted) {
 		try {
 			const response = await fetch(`${url}/wp-login.php`, {
 				signal: ready,
@@ -329,15 +349,23 @@ async function cleanupSite(folder, root, env) {
 }
 
 async function cleanupChecks(directory, root) {
-	const entries = fs.readdirSync(directory, { withFileTypes: true });
-	for (const entry of entries) {
-		if (entry.isDirectory() && entry.name.startsWith('site-')) {
-			await cleanupSite(
-				path.join(directory, entry.name),
-				root,
-				process.env
-			);
-		}
+	const entries = fs
+		.readdirSync(directory, { withFileTypes: true })
+		.filter(
+			(entry) => entry.isDirectory() && entry.name.startsWith('site-')
+		);
+	const cleanups = await Promise.allSettled(
+		entries.map((entry) =>
+			cleanupSite(path.join(directory, entry.name), root, process.env)
+		)
+	);
+	const failures = cleanups.filter((result) => result.status === 'rejected');
+	if (failures.length) {
+		const errors = failures.map((result) => result.reason);
+		throw new AggregateError(
+			errors,
+			errors.map((error) => error.message).join('\n')
+		);
 	}
 	fs.rmSync(directory, { recursive: true, force: true });
 }

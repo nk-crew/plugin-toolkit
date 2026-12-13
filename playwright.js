@@ -139,25 +139,32 @@ function createPlaywrightConfig({
 		...(isolated && { webServer: undefined }),
 	};
 	const artifacts = process.env.NK_CHECK_ARTIFACTS;
-	if (isolated && artifacts && Array.isArray(config.reporter)) {
-		config.reporter = config.reporter.map((entry) => {
+	if (artifacts && Array.isArray(config.reporter)) {
+		config.reporter = config.reporter.map((entry, index) => {
 			const [name, options] = toReporterEntry(entry);
-			if (
-				!['json', 'junit', 'blob'].includes(name) ||
-				!options?.outputFile
-			) {
+			if (!['json', 'junit', 'blob', 'html'].includes(name) || !options) {
 				return entry;
 			}
-			return [
-				name,
-				{
-					...options,
-					outputFile: path.join(
-						artifacts,
-						path.basename(options.outputFile)
-					),
-				},
-			];
+			const scoped = { ...options };
+			for (const field of ['outputFile', 'outputDir', 'outputFolder']) {
+				if (!options[field]) {
+					continue;
+				}
+				const output = path.resolve(artifacts, options[field]);
+				const relative = path.relative(artifacts, output);
+				scoped[field] =
+					relative === '..' ||
+					relative.startsWith(`..${path.sep}`) ||
+					path.isAbsolute(relative)
+						? path.join(
+								artifacts,
+								name,
+								String(index),
+								path.basename(output)
+							)
+						: output;
+			}
+			return [name, scoped];
 		});
 	}
 	return config;

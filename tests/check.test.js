@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
@@ -195,6 +196,25 @@ test('one checkout cannot overlap an install with another check', async (t) => {
 	await second.closed;
 });
 
+test('a different service on the coordination port fails with a diagnostic', async (t) => {
+	const f = await fixture(t);
+	const root = fs.realpathSync(f.root);
+	const port =
+		32000 +
+		(createHash('sha256').update(root).digest().readUInt16BE() % 6000);
+	const server = net.createServer((socket) =>
+		socket.end('unrelated service')
+	);
+	await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
+	t.after(() => server.close());
+	const outcome = await f.start(['run', '--', node, '-e', '']).closed;
+	assert.equal(outcome.status, 1, outcome.output);
+	assert.match(
+		outcome.output,
+		new RegExp(`coordination port ${port} is held by another service`)
+	);
+});
+
 function wordpress(f) {
 	f.write(
 		'.wp-env.json',
@@ -219,6 +239,7 @@ function wordpress(f) {
 		const fs = require('node:fs');
 		const path = require('node:path');
 		const { spawn, spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 		const env = process.env;
 		const log = (event) => fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(event) + '\\n');
 		const args = process.argv.slice(2);
@@ -236,6 +257,7 @@ function wordpress(f) {
 		log(['start', env.COMPOSE_PROJECT_NAME, env.WP_ENV_PORT, config, {
 			owner: process.ppid, cache, gitDir: env.GIT_DIR,
 			wpConfig: config.core && fs.existsSync(path.join(config.core, 'wp-config.php')),
+			wpIncludes: config.core && fs.existsSync(path.join(config.core, 'wp-includes/index.php')),
 		}]);
 		if (env.FAIL_STARTUP) process.exit(19);
 		const child = spawn(process.execPath, ['-e',
@@ -354,6 +376,31 @@ test('a killed worker leaves its parent enough information to clean the site', a
 	assert.deepEqual(fs.readdirSync(f.tmp), []);
 });
 
+test('cleanup continues when one Compose project fails to stop', async (t) => {
+	const f = await fixture(t);
+	for (const site of ['site-failed', 'site-healthy']) {
+		const folder = path.join(f.tmp, site, 'wp-env/compose');
+		fs.mkdirSync(folder, { recursive: true });
+		fs.writeFileSync(path.join(folder, 'docker-compose.yml'), '');
+	}
+	f.binary(
+		'docker',
+		`
+		if (process.argv.some((arg) => arg.includes('site-failed'))) process.exit(19);
+	`
+	);
+	const result = await f.start([
+		'run',
+		'--',
+		node,
+		'-e',
+		`require(${JSON.stringify(path.join(scripts, 'check-site.js'))}).cleanupChecks(${JSON.stringify(f.tmp)}, process.cwd()).catch((error) => { console.error(error.message); process.exitCode = 1; });`,
+	]).closed;
+	assert.equal(result.status, 1, result.output);
+	assert.match(result.output, /Could not clean up.*site-failed/);
+	assert.deepEqual(fs.readdirSync(f.tmp), ['site-failed']);
+});
+
 test('a custom core uses its own source and drops inherited site and Git settings', async (t) => {
 	const f = await fixture(t);
 	wordpress(f);
@@ -372,11 +419,19 @@ test('a custom core uses its own source and drops inherited site and Git setting
 
 	fs.mkdirSync(path.join(f.root, 'local-core'));
 	f.write('local-core/wp-config.php', '<?php /* synthetic site config */');
+	fs.mkdirSync(path.join(f.root, 'local-core/linked-includes'));
+	f.write('local-core/linked-includes/index.php', '<?php');
+	fs.symlinkSync(
+		'linked-includes',
+		path.join(f.root, 'local-core/wp-includes')
+	);
+
 	const local = await f.start(['test', '--', node, '-e', ''], {
 		WP_ENV_CORE: './local-core',
 	}).closed;
 	assert.equal(local.status, 0, local.output);
 	assert.equal(f.events()[2][4].wpConfig, false);
+	assert.equal(f.events()[2][4].wpIncludes, true);
 	assert.equal(
 		fs.existsSync(path.join(f.root, 'local-core/wp-config.php')),
 		true

@@ -4,6 +4,7 @@ const os = require('node:os');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const SLOT_PORTS = [46170, 46171];
+const OWNER_SIGNATURE = 'nk-plugin-toolkit\n';
 
 function command(bin, args, { cwd, env, signal, capture = false } = {}) {
 	return new Promise((resolve, reject) => {
@@ -80,11 +81,35 @@ async function requireSuccess(bin, args, options) {
 
 function listen(port) {
 	return new Promise((resolve, reject) => {
-		const server = net.createServer((socket) => socket.destroy());
+		const server = net.createServer((socket) =>
+			socket.end(OWNER_SIGNATURE)
+		);
 		server.once('error', reject);
 		server.listen({ host: '127.0.0.1', port, exclusive: true }, () => {
 			resolve(server);
 		});
+	});
+}
+
+function belongsToCheck(port) {
+	return new Promise((resolve) => {
+		const socket = net.createConnection({ host: '127.0.0.1', port });
+		let signature = '';
+		socket.setEncoding('utf8');
+		socket.setTimeout(2000, () => socket.destroy());
+		socket.on('data', (data) => {
+			signature += data;
+			if (signature.length >= OWNER_SIGNATURE.length) {
+				socket.destroy();
+			}
+		});
+		socket.on('error', (error) => {
+			if (error.code === 'ECONNREFUSED') {
+				// The check released its lease between bind and connect.
+				resolve(true);
+			}
+		});
+		socket.once('close', () => resolve(signature === OWNER_SIGNATURE));
 	});
 }
 
@@ -99,6 +124,11 @@ async function acquire(ports, signal, waitMessage, ready = () => true) {
 			} catch (error) {
 				if (error.code !== 'EADDRINUSE') {
 					throw error;
+				}
+				if (ports.length === 1 && !(await belongsToCheck(port))) {
+					throw new Error(
+						`The check coordination port ${port} is held by another service.`
+					);
 				}
 				continue;
 			}

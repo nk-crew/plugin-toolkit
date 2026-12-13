@@ -61,7 +61,7 @@ async function cacheRepositories(cache, workdir, signal, env) {
 				continue;
 			}
 			fs.mkdirSync(cache, { recursive: true });
-			temporary = fs.mkdtempSync(path.join(workdir, '.incoming-'));
+			temporary = fs.mkdtempSync(path.join(cache, '.incoming-'));
 			// Cache Git metadata only. wp-env writes DB credentials and site
 			// addresses into untracked wp-config.php and wp-tests-config.php.
 			fs.cpSync(
