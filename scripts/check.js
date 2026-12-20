@@ -296,7 +296,10 @@ async function run(options, signal) {
 						'Use nk-check test to provide a site for nested checks.'
 					);
 				}
-				return withSite({ root, signal, env: siteEnv }, use);
+				const focused =
+					options.shards === 1 &&
+					['phpunit', 'playwright'].includes(options.name);
+				return withSite({ root, signal, env: siteEnv, focused }, use);
 			});
 		} finally {
 			release();

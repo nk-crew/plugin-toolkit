@@ -375,7 +375,8 @@ const { createHash } = require('node:crypto');
 		const pidFile = path.join(env.WP_ENV_HOME, 'pid');
 		if (process.argv[5] === 'exec') {
 			fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(['exec', env.COMPOSE_PROJECT_NAME, process.argv.slice(6)]) + '\\n');
-			process.exit(17);
+			if (process.argv.includes('list')) console.log('["main-plugin"]');
+			process.exit(process.argv.includes('vendor/bin/phpunit') ? 17 : 0);
 		}
 		if (process.argv.includes('stop')) {
 			fs.writeFileSync(path.join(env.WP_ENV_HOME, 'stop'), JSON.stringify(process.argv.slice(5)));
@@ -426,6 +427,84 @@ test('PHPUnit runs in the prepared site and preserves arguments and failure stat
 	]);
 	assert.equal(down[0], 'down');
 	assert.equal(down[1], start[1]);
+});
+
+test('orb checks restore before activation and do not retry a failed suite', {
+	skip: process.platform !== 'linux',
+}, async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	f.write(
+		'package.json',
+		JSON.stringify({ nkPluginToolkit: { plugins: ['main-plugin'] } })
+	);
+	f.write(
+		'.wp-env.json',
+		JSON.stringify({
+			core: 'WordPress/WordPress#6.8',
+			mappings: { 'wp-content/plugins/main-plugin': '.' },
+			lifecycleScripts: { afterStart: 'nk-activate-plugins' },
+		})
+	);
+	async function run(extra) {
+		const offset = f.events().length;
+		const result = await f.start(['phpunit', '--', '--filter', 'Example'], {
+			AMP_ORB: '1',
+			...extra,
+		}).closed;
+		assert.equal(result.status, 17, result.output);
+		return f
+			.events()
+			.slice(offset)
+			.map(([event, , args]) => {
+				if (event !== 'exec') return event;
+				if (args.at(-1) === 'true') return 'probe';
+				if (args.includes('mysql'))
+					return args.at(-1).includes('mariadb-dump')
+						? 'dump'
+						: 'restore';
+				return (
+					[
+						'activate',
+						'list',
+						'update-db',
+						'vendor/bin/phpunit',
+					].find((name) => args.includes(name)) || 'reset'
+				);
+			});
+	}
+	const checks = ['update-db', 'activate', 'list', 'vendor/bin/phpunit'];
+	assert.deepEqual(await run(), ['start', 'dump', ...checks]);
+	assert.deepEqual(await run(), ['probe', 'reset', 'restore', ...checks]);
+	const folder = path.join(f.tmp, fs.readdirSync(f.tmp)[0]);
+	const home = path.join(folder, 'wp-env');
+	const workdir = fs
+		.readdirSync(home)
+		.find((name) => /^[a-f0-9]{32}$/.test(name));
+	fs.writeFileSync(path.join(home, workdir, 'object-cache.php'), 'dirty');
+	assert.deepEqual(await run(), ['down', 'start', 'dump', ...checks]);
+	assert.notEqual(
+		f.events().filter(([event]) => event === 'start')[1][1],
+		f.events()[0][1]
+	);
+	assert.deepEqual(await run({ WP_ENV_PHP_VERSION: '8.3' }), [
+		'down',
+		'start',
+		'dump',
+		...checks,
+	]);
+	fs.writeFileSync(path.join(folder, 'ready.json'), '{');
+	assert.deepEqual(await run({ NK_CHECK_FRESH: '1' }), [
+		'down',
+		'start',
+		'vendor/bin/phpunit',
+		'down',
+	]);
+	assert.deepEqual(
+		await run({ WP_ENV_LIFECYCLE_SCRIPT_AFTER_START: 'custom' }),
+		['start', 'vendor/bin/phpunit', 'down']
+	);
+	assert.deepEqual(fs.readdirSync(f.tmp), []);
 });
 
 test('nested checks reuse one test site and keep the external site untouched', async (t) => {
