@@ -227,9 +227,10 @@ async function localSlot(signal, cwd, gate) {
 }
 
 async function reserveSitePort(signal) {
-	for (;;) {
+	// wp-env bakes this port into Apache's image. Prefer the same free
+	// port on each run so Docker can reuse those layers across sites.
+	for (let port = 10000; port < 16000; port++) {
 		signal.throwIfAborted();
-		const port = 10000 + Math.floor(Math.random() * 6000);
 		let lease;
 		try {
 			// Keep the companion port bound while Docker takes the HTTP port.
@@ -244,6 +245,7 @@ async function reserveSitePort(signal) {
 			}
 		}
 	}
+	throw new Error('No free WordPress check port in 10000–15999.');
 }
 
 module.exports = {

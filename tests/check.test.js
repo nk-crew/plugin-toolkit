@@ -373,8 +373,13 @@ const { createHash } = require('node:crypto');
 		const path = require('node:path');
 		const env = process.env;
 		const pidFile = path.join(env.WP_ENV_HOME, 'pid');
+		if (process.argv.includes('stop')) {
+			fs.writeFileSync(path.join(env.WP_ENV_HOME, 'stop'), JSON.stringify(process.argv.slice(5)));
+			process.exit(env.FAIL_STARTUP ? 1 : 0);
+		}
 		if (fs.existsSync(pidFile)) process.kill(Number(fs.readFileSync(pidFile)), 'SIGTERM');
-		fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(['down', env.COMPOSE_PROJECT_NAME, process.argv.slice(2)]) + '\\n');
+		const stop = JSON.parse(fs.readFileSync(path.join(env.WP_ENV_HOME, 'stop'), 'utf8'));
+		fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(['down', env.COMPOSE_PROJECT_NAME, process.argv.slice(2), stop]) + '\\n');
 	`
 	);
 	fs.symlinkSync(
@@ -417,6 +422,9 @@ test('nested checks reuse one test site and keep the external site untouched', a
 		'check',
 	]);
 	assert.equal(down[1], start[1]);
+	assert.deepEqual(down[3], ['stop', '--timeout', '0', 'cli']);
+	assert.ok(down[2].includes('--volumes'));
+	assert.ok(!down[2].includes('--timeout'));
 	assert.equal(
 		fs.readFileSync(path.join(f.root, 'manual-site'), 'utf8'),
 		'external'
@@ -495,6 +503,51 @@ test('cleanup continues when one Compose project fails to stop', async (t) => {
 	assert.equal(result.status, 1, result.output);
 	assert.match(result.output, /Could not clean up.*site-failed/);
 	assert.deepEqual(fs.readdirSync(f.tmp), ['site-failed']);
+});
+
+test('plugin archives do not disable the core cache or collide with it', async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	const cache = path.join(
+		f.root,
+		'node_modules/.cache/nk-plugin-toolkit/12.2.0'
+	);
+	fs.mkdirSync(cache, { recursive: true });
+	for (const args of [
+		['init'],
+		[
+			'-c',
+			'user.email=test@example.org',
+			'-c',
+			'user.name=Test',
+			'commit',
+			'--allow-empty',
+			'-m',
+			'core',
+		],
+	]) {
+		const result = spawnSync('git', args, { cwd: cache });
+		assert.equal(result.status, 0, result.stderr.toString());
+	}
+	fs.renameSync(path.join(cache, '.git'), path.join(cache, 'WordPress'));
+	for (const [archive, reuse] of [
+		['wordpress-importer.0.9.7.zip', true],
+		['wordpress.6.8.zip', false],
+		['wordpress-phpunit.zip', false],
+	]) {
+		const source = `https://downloads.wordpress.org/plugin/${archive}`;
+		f.write(
+			'.wp-env.override.json',
+			JSON.stringify({
+				mappings: { 'wp-content/plugins/helper': source },
+			})
+		);
+		const result = await f.start(['test', '--', node, '-e', '']).closed;
+		assert.equal(result.status, 0, result.output);
+		const start = f.events().at(-2);
+		assert.equal(start[4].cache, reuse, archive);
+		assert.equal(start[3].mappings['wp-content/plugins/helper'], source);
+	}
 });
 
 test('a custom core uses its own source and drops inherited site and Git settings', async (t) => {
