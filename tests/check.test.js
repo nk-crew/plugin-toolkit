@@ -798,7 +798,7 @@ test('parallel Playwright shards own different ports, reports, auth and results'
 		const env = process.env;
 		const args = process.argv.slice(2);
 		const output = args[args.indexOf('--output') + 1];
-		require('node:child_process').execFileSync('nk-wp-env', ['run', 'tests-cli', '--', 'wp', 'core', 'version']);
+		require('node:child_process').execFileSync('nk-wp-env', ['run', 'tests-cli', 'wp', 'core', 'version']);
 		fs.mkdirSync(output, { recursive: true });
 		fs.writeFileSync(env.STORAGE_STATE_PATH, '{}');
 		fs.writeFileSync('flaky-tests/fixture.json', '{}');
@@ -840,6 +840,14 @@ test('parallel Playwright shards own different ports, reports, auth and results'
 	);
 	const starts = f.events().filter(([action]) => action === 'start');
 	const shards = f.events().filter(([action]) => action === 'shard');
+	const commands = f.events().filter(([action]) => action === 'exec');
+	assert.deepEqual(
+		commands.map(([, project]) => project).sort(),
+		starts.map(([, project]) => project).sort()
+	);
+	for (const [, , args] of commands) {
+		assert.deepEqual(args.slice(-4), ['cli', 'wp', 'core', 'version']);
+	}
 	const stopped = f.events().filter(([action]) => action === 'down');
 	assert.equal(new Set(starts.map((entry) => entry[2])).size, 2);
 	assert.deepEqual(shards.map((entry) => entry[2]).sort(), [
