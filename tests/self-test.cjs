@@ -353,9 +353,7 @@ function buildPlaywrightConfig(ci, options = {}) {
  * Requires a module with `@playwright/test` stubbed out.
  *
  * It is an optional peer dependency and is not installed here. The config
- * factory only reads `devices` from it, for the `projects` block that none of
- * these checks look at, so an empty stub keeps the self-test instant instead of
- * pulling in a browser download.
+ * factory only reads `devices` from it. These checks need no device presets.
  *
  * @param {string} id The module to load.
  * @return {Object} The module exports.
@@ -390,6 +388,26 @@ function reporterNames(reporter) {
 				typeof entry === 'string' ? entry : entry[0]
 			);
 }
+
+check('WebKit only requests a window on Linux with a display', () => {
+	const previous = process.env.DISPLAY;
+	const webkit = () =>
+		buildPlaywrightConfig(false).projects.find(
+			(project) => project.name === 'webkit'
+		).use;
+	try {
+		delete process.env.DISPLAY;
+		assert.equal(webkit().headless, true);
+		process.env.DISPLAY = ':99';
+		assert.equal(webkit().headless, process.platform !== 'linux');
+	} finally {
+		if (previous === undefined) {
+			delete process.env.DISPLAY;
+		} else {
+			process.env.DISPLAY = previous;
+		}
+	}
+});
 
 check('extra reporters are appended to the defaults, not swapped in', () => {
 	const flaky = './config/flaky-tests-reporter.js';

@@ -7,7 +7,6 @@
  * Using `url` here silently breaks every spec that compares absolute links.
  */
 
-const os = require('node:os');
 const path = require('node:path');
 const { devices } = require('@playwright/test');
 const { getPorts } = require('./scripts/env-ports.js');
@@ -123,7 +122,9 @@ function createPlaywrightConfig({
 				name: 'webkit',
 				use: {
 					...devices['Desktop Safari'],
-					headless: os.type() !== 'Linux',
+					// Older Linux WebKit builds need a display for custom drag data.
+					headless:
+						process.platform !== 'linux' || !process.env.DISPLAY,
 				},
 				grep: /@webkit/,
 				grepInvert: /-webkit/,
