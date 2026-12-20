@@ -344,7 +344,7 @@ const { createHash } = require('node:crypto');
 			process.exit(0);
 		}
 		const config = JSON.parse(fs.readFileSync(env.NK_CHECK_WP_CONFIG, 'utf8'));
-		const compose = path.join(env.WP_ENV_HOME, 'fake', 'docker-compose.yml');
+		const compose = path.join(env.WP_ENV_HOME, createHash('md5').update(env.NK_CHECK_WP_CONFIG).digest('hex'), 'docker-compose.yml');
 		fs.mkdirSync(path.dirname(compose), { recursive: true });
 		fs.writeFileSync(compose, '');
 		const cache = Object.values(fs.readdirSync(env.WP_ENV_HOME)).some(
@@ -373,6 +373,10 @@ const { createHash } = require('node:crypto');
 		const path = require('node:path');
 		const env = process.env;
 		const pidFile = path.join(env.WP_ENV_HOME, 'pid');
+		if (process.argv[5] === 'exec') {
+			fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(['exec', env.COMPOSE_PROJECT_NAME, process.argv.slice(6)]) + '\\n');
+			process.exit(17);
+		}
 		if (process.argv.includes('stop')) {
 			fs.writeFileSync(path.join(env.WP_ENV_HOME, 'stop'), JSON.stringify(process.argv.slice(5)));
 			process.exit(env.FAIL_STARTUP ? 1 : 0);
@@ -387,6 +391,42 @@ const { createHash } = require('node:crypto');
 		path.join(f.bin, 'nk-wp-env')
 	);
 }
+
+test('PHPUnit runs in the prepared site and preserves arguments and failure status', async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	f.write(
+		'package.json',
+		JSON.stringify({ nkPluginToolkit: { plugins: ['main-plugin'] } })
+	);
+	const result = await f.start([
+		'phpunit',
+		'--',
+		'--filter',
+		'name with spaces',
+	]).closed;
+	assert.equal(result.status, 17, result.output);
+	const [start, exec, down] = f.events();
+	assert.deepEqual(exec, [
+		'exec',
+		start[1],
+		[
+			'-w',
+			'/var/www/html/wp-content/plugins/main-plugin',
+			'--user',
+			`${process.getuid()}:${process.getgid()}`,
+			'-T',
+			'wordpress',
+			'vendor/bin/phpunit',
+			'-c',
+			'phpunit.xml.dist',
+			'--filter',
+			'name with spaces',
+		],
+	]);
+	assert.equal(down[0], 'down');
+	assert.equal(down[1], start[1]);
+});
 
 test('nested checks reuse one test site and keep the external site untouched', async (t) => {
 	const f = await fixture(t);
@@ -505,9 +545,7 @@ test('cleanup continues when one Compose project fails to stop', async (t) => {
 	assert.deepEqual(fs.readdirSync(f.tmp), ['site-failed']);
 });
 
-test('plugin archives do not disable the core cache or collide with it', async (t) => {
-	const f = await fixture(t);
-	wordpress(f);
+function cachedCore(f) {
 	const cache = path.join(
 		f.root,
 		'node_modules/.cache/nk-plugin-toolkit/12.2.0'
@@ -525,11 +563,37 @@ test('plugin archives do not disable the core cache or collide with it', async (
 			'-m',
 			'core',
 		],
+		[
+			'remote',
+			'add',
+			'origin',
+			'https://github.com/WordPress/WordPress.git',
+		],
 	]) {
 		const result = spawnSync('git', args, { cwd: cache });
 		assert.equal(result.status, 0, result.stderr.toString());
 	}
 	fs.renameSync(path.join(cache, '.git'), path.join(cache, 'WordPress'));
+	return cache;
+}
+
+test('a checkout can seed WordPress after npm replaces node_modules', async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	assert.equal(spawnSync('git', ['init'], { cwd: f.root }).status, 0);
+	const cache = cachedCore(f);
+	const first = await f.start(['test', '--', node, '-e', '']).closed;
+	assert.equal(first.status, 0, first.output);
+	fs.rmSync(cache, { recursive: true });
+	const second = await f.start(['test', '--', node, '-e', '']).closed;
+	assert.equal(second.status, 0, second.output);
+	assert.equal(f.events().at(-2)[4].cache, true);
+});
+
+test('plugin archives do not disable the core cache or collide with it', async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	cachedCore(f);
 	for (const [archive, reuse] of [
 		['wordpress-importer.0.9.7.zip', true],
 		['wordpress.6.8.zip', false],

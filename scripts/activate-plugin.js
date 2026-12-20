@@ -24,6 +24,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { findProjectRoot } = require('./env-ports.js');
+const { siteCommand } = require('./check-site.js');
 
 const isolatedConfig = process.env.NK_CHECK_WP_CONFIG;
 const CONTAINERS = isolatedConfig ? ['cli'] : ['cli', 'tests-cli'];
@@ -82,16 +83,12 @@ const wpEnvBin = fs.existsSync(localBin) ? localBin : 'wp-env';
  * @return {{ status: number, output: string }} The result.
  */
 function wpCli(container, args) {
-	const config = isolatedConfig ? ['--config', isolatedConfig] : [];
-	const result = spawnSync(
-		wpEnvBin,
-		[...config, 'run', container, 'wp', ...args],
-		{
-			cwd: projectRoot,
-			encoding: 'utf-8',
-			shell: process.platform === 'win32',
-		}
-	);
+	const [bin, ...prefix] = siteCommand(process.env, wpEnvBin, container);
+	const result = spawnSync(bin, [...prefix, 'wp', ...args], {
+		cwd: projectRoot,
+		encoding: 'utf-8',
+		shell: process.platform === 'win32',
+	});
 
 	const stdout = result.stdout || '';
 	const stderr = result.stderr || '';
