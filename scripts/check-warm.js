@@ -119,26 +119,13 @@ async function prepareSite(env, root, signal, restore) {
 		throw new Error('WordPress files changed.');
 	}
 	if (!restore) fs.writeFileSync(baseline, files);
-	const exec = (service, script) =>
-		requireSuccess(
-			'docker',
-			[
-				'compose',
-				'-f',
-				env.NK_CHECK_COMPOSE,
-				'exec',
-				'-T',
-				service,
-				'sh',
-				'-ec',
-				script,
-			],
-			{ cwd: root, env, signal }
-		);
 	if (restore) {
-		await exec('cli', 'true');
+		await exec(env, root, signal, 'cli', 'true');
 		// Flush Apache workers and their PHP caches before replacing site data.
 		await exec(
+			env,
+			root,
+			signal,
 			'wordpress',
 			`test "$(cat /proc/1/comm)" = apache2
 			trap '' HUP
@@ -147,9 +134,34 @@ async function prepareSite(env, root, signal, restore) {
 			rm -rf uploads test-suite-uploads cache`
 		);
 	}
+	await prepareDatabase(env, root, signal, restore);
+}
+
+function exec(env, root, signal, service, script) {
+	return requireSuccess(
+		'docker',
+		[
+			'compose',
+			'-f',
+			env.NK_CHECK_COMPOSE,
+			'exec',
+			'-T',
+			service,
+			'sh',
+			'-ec',
+			script,
+		],
+		{ cwd: root, env, signal }
+	);
+}
+
+function prepareDatabase(env, root, signal, restore) {
 	// Keep the snapshot inside the disposable database container, outside the
 	// WordPress mounts. DROP DATABASE also removes tables created by tests.
-	await exec(
+	return exec(
+		env,
+		root,
+		signal,
 		'mysql',
 		`export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"
 		test "$MYSQL_DATABASE" = wordpress
@@ -157,4 +169,4 @@ async function prepareSite(env, root, signal, restore) {
 	);
 }
 
-module.exports = { warmSite, prepareSite };
+module.exports = { warmSite, prepareSite, prepareDatabase };

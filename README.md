@@ -170,6 +170,16 @@ one site by default. `--shards=2` assigns tests
 using Playwright's own sharding and starts a different site for each shard.
 Keep the existing full CI and release commands.
 
+For local CI that already runs `check:phpcs` and `check:phpunit`, use
+`nk-check playwright --shards=2 --php --` after build and lint. Both sites
+start normally. The first saves its MariaDB database after `afterStart`, runs
+the two npm scripts in order, then replaces the entire database with that
+snapshot before either browser starts. PHP failures stop both shards. The
+snapshot covers the database only: PHP tests must clean up files they write.
+This mode requires the standard wp-env 12 Compose database on macOS or Linux.
+Pass browser options such as `--retries=2` after `--`. For test discovery,
+leave out `--php` and use `--list` as usual.
+
 Group sequential commands under `nk-check test` to share startup and the
 test database within that invocation:
 

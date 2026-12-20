@@ -752,6 +752,77 @@ test('Playground listens on loopback', () => {
 	assert.equal(result.stdout.trim(), '127.0.0.1');
 });
 
+test('paired PHP checks restore a clean site before either browser starts', {
+	timeout: 20000,
+}, async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	f.write('.wp-env.json', '{}');
+	f.binary(
+		'npm',
+		`
+		const env = process.env;
+		if (!env.NK_CHECK_WP_CONFIG || env.NK_CHECK_ROOT !== process.cwd()) process.exit(9);
+		const script = process.argv[3];
+		require('node:fs').appendFileSync(env.FIXTURE_LOG, JSON.stringify([script, env.COMPOSE_PROJECT_NAME]) + '\\n');
+		if (env.FAIL_PHP && script === 'check:phpunit') process.exit(17);
+	`
+	);
+	f.binary(
+		'playwright',
+		`
+		const env = process.env;
+		require('node:fs').appendFileSync(env.FIXTURE_LOG, JSON.stringify(['browser', env.COMPOSE_PROJECT_NAME, process.argv.slice(2)]) + '\\n');
+		if (process.argv.includes('--shard=2/2')) process.exit(23);
+	`
+	);
+	const args = ['playwright', '--shards=2', '--php', '--', '--retries=2'];
+	const failed = await f.start(args, { FAIL_PHP: '1' }).closed;
+	assert.equal(failed.status, 17, failed.output);
+	assert.equal(
+		f.events().some(([event]) => event === 'browser'),
+		false
+	);
+	assert.equal(f.events().filter(([event]) => event === 'down').length, 2);
+	const offset = f.events().length;
+	const result = await f.start(args).closed;
+	assert.equal(result.status, 23, result.output);
+	const events = f.events().slice(offset);
+	const php = events.filter(([event]) => event.startsWith('check:'));
+	assert.deepEqual(
+		php.map(([event]) => event),
+		['check:phpcs', 'check:phpunit']
+	);
+	const site = php[0][1];
+	assert.equal(php[1][1], site);
+	const browsers = events.filter(([event]) => event === 'browser');
+	assert.equal(new Set(browsers.map(([, project]) => project)).size, 2);
+	assert.ok(browsers.some(([, project]) => project === site));
+	assert.ok(browsers.every(([, , flags]) => flags.includes('--retries=2')));
+	const steps = events
+		.filter(([event]) => !['start', 'down'].includes(event))
+		.map(([event, project, flags]) => {
+			if (event !== 'exec') return event;
+			assert.equal(project, site);
+			if (flags.includes('mysql'))
+				return flags.at(-1).includes('mariadb-dump')
+					? 'snapshot'
+					: 'restore';
+			return 'reset';
+		});
+	assert.deepEqual(steps, [
+		'snapshot',
+		'check:phpcs',
+		'check:phpunit',
+		'restore',
+		'browser',
+		'browser',
+	]);
+	for (const action of ['start', 'down'])
+		assert.equal(events.filter(([event]) => event === action).length, 2);
+	assert.deepEqual(fs.readdirSync(f.tmp), []);
+});
+
 test('a foreign listener on the second slot fails a pair instead of waiting forever', {
 	timeout: 5000,
 }, async (t) => {

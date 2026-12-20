@@ -11,7 +11,7 @@ const {
 	withNetworkPhase,
 } = require('./check-process.js');
 const { cacheRepositories, seedRepositories } = require('./check-sources.js');
-const { warmSite, prepareSite } = require('./check-warm.js');
+const { warmSite, prepareSite, prepareDatabase } = require('./check-warm.js');
 
 function readJson(file, fallback) {
 	try {
@@ -206,7 +206,7 @@ function siteCommand(env, wpEnv, container, directory = '') {
 
 const rebuild = Symbol('rebuild');
 
-async function withSite({ root, signal, env, focused }, work) {
+async function withSite({ root, signal, env, focused, php }, work) {
 	const wpEnv = localBin(root, 'wp-env');
 	const { version } = readJson(
 		path.join(root, 'node_modules/@wordpress/env/package.json'),
@@ -223,7 +223,17 @@ async function withSite({ root, signal, env, focused }, work) {
 	}
 
 	const input = siteConfig(root);
-	const context = { root, signal, env, wpEnv, input, version };
+	if (
+		php &&
+		(process.platform === 'win32' ||
+			!version.startsWith('12.') ||
+			Object.keys(input.config).some((key) => key.startsWith('DB_')))
+	) {
+		throw new Error(
+			'Paired PHP checks require the wp-env 12 Compose database on macOS or Linux.'
+		);
+	}
+	const context = { root, signal, env, wpEnv, input, version, php };
 	if (
 		focused &&
 		!env.CI &&
@@ -276,7 +286,19 @@ async function withSite({ root, signal, env, focused }, work) {
 }
 
 async function startSite(
-	{ root, signal, env, folder, wpEnv, input, version, port, warm, restore },
+	{
+		root,
+		signal,
+		env,
+		folder,
+		wpEnv,
+		input,
+		version,
+		port,
+		warm,
+		restore,
+		php,
+	},
 	work
 ) {
 	const wpHome = path.join(folder, 'wp-env');
@@ -431,6 +453,21 @@ async function startSite(
 			);
 			await waitForSite(baseURL, signal);
 			keep = true;
+		}
+		if (php) {
+			// Keep the activation and fixtures installed by the afterStart hook.
+			await prepareDatabase(siteEnv, root, signal, false);
+			for (const script of ['check:phpcs', 'check:phpunit']) {
+				await requireSuccess('npm', ['run', script], {
+					cwd: root,
+					env: siteEnv,
+					signal,
+				});
+			}
+			await prepareDatabase(siteEnv, root, signal, true);
+			console.error(
+				`Restored the WordPress database on port ${port} after PHP checks.`
+			);
 		}
 		return await work(siteEnv, warm ? env.NK_CHECK_TEMP : folder);
 	} catch (error) {
