@@ -4,6 +4,7 @@ const {
 	availablePort,
 	command,
 	requireSuccess,
+	withNetworkPhase,
 } = require('./check-process.js');
 const {
 	localBin,
@@ -307,19 +308,21 @@ async function runPlaywright(context, env, args, shard, temporary) {
 		NK_CHECK_WORKDIR: workdir,
 		STORAGE_STATE_PATH: path.join(auth, 'admin.json'),
 	};
-	const { status } = await command(
-		bin,
-		[
-			'test',
-			'--config',
-			config,
-			'--workers=1',
-			...args.forward,
-			...shard,
-			'--output',
-			path.join(artifacts, 'test-results'),
-		],
-		{ cwd: workdir, env: playwrightEnv, signal }
+	const { status } = await withNetworkPhase(env, 'browser', signal, () =>
+		command(
+			bin,
+			[
+				'test',
+				'--config',
+				config,
+				'--workers=1',
+				...args.forward,
+				...shard,
+				'--output',
+				path.join(artifacts, 'test-results'),
+			],
+			{ cwd: workdir, env: playwrightEnv, signal }
+		)
 	);
 	if (status) {
 		throw Object.assign(

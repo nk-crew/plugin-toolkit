@@ -28,7 +28,7 @@ async function fixture(t) {
 	fs.writeFileSync(path.join(root, 'package.json'), '{}');
 	fs.writeFileSync(log, '');
 	const listeners = await Promise.all(
-		[0, 0].map(
+		[0, 0, 0, 0].map(
 			() =>
 				new Promise((resolve) => {
 					const server = net.createServer();
@@ -383,7 +383,7 @@ const { createHash } = require('node:crypto');
 		}
 		if (fs.existsSync(pidFile)) process.kill(Number(fs.readFileSync(pidFile)), 'SIGTERM');
 		const stop = JSON.parse(fs.readFileSync(path.join(env.WP_ENV_HOME, 'stop'), 'utf8'));
-		fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(['down', env.COMPOSE_PROJECT_NAME, process.argv.slice(2), stop]) + '\\n');
+		fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(['down', env.COMPOSE_PROJECT_NAME, process.argv.slice(2), stop, env.NK_CHECK_SLOT]) + '\\n');
 	`
 	);
 	fs.symlinkSync(
@@ -517,6 +517,7 @@ test('a killed worker leaves its parent enough information to clean the site', a
 		['start', 'enter', 'down']
 	);
 	assert.equal(f.events().at(-1)[1], site[1]);
+	assert.ok(['0', '1'].includes(f.events().at(-1)[4]));
 	assert.deepEqual(fs.readdirSync(f.tmp), []);
 });
 
@@ -684,10 +685,22 @@ test('parallel Playwright shards own different ports, reports, auth and results'
 			'shard', env.COMPOSE_PROJECT_NAME, args.find(arg => arg.startsWith('--shard=')),
 			output, env.STORAGE_STATE_PATH, env.NK_CHECK_ARTIFACTS
 		]) + '\\n');
+		const deadline = Date.now() + 5000;
+		const barrier = setInterval(() => {
+			if (Date.now() > deadline) process.exit(2);
+			if (fs.readFileSync(env.FIXTURE_LOG, 'utf8').split('"shard"').length < 3) return;
+			clearInterval(barrier);
+			setTimeout(() => fs.appendFileSync(env.FIXTURE_LOG, '["finished"]\\n'), args.includes('--shard=1/2') ? 600 : 0);
+		}, 20);
 	`
 	);
 	const result = await f.start(['playwright', '--shards=2']).closed;
 	assert.equal(result.status, 0, result.output);
+	const phases = f.events().map(([event]) => event);
+	assert.ok(
+		phases.lastIndexOf('finished') < phases.indexOf('down'),
+		phases.join(', ')
+	);
 	const starts = f.events().filter(([action]) => action === 'start');
 	const shards = f.events().filter(([action]) => action === 'shard');
 	const stopped = f.events().filter(([action]) => action === 'down');

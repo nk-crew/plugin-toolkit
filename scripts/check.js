@@ -262,9 +262,10 @@ async function run(options, signal) {
 	}
 
 	async function admit(work) {
+		const siteEnv = { ...scoped };
 		const release = nested
 			? () => {}
-			: await localSlot(signal, root, scoped.NK_DEVSERVER_GATE);
+			: await localSlot(signal, root, siteEnv);
 		try {
 			return await work(async (use, exclusive = false) => {
 				if (scoped.NK_CHECK_WP_CONFIG) {
@@ -295,7 +296,7 @@ async function run(options, signal) {
 						'Use nk-check test to provide a site for nested checks.'
 					);
 				}
-				return withSite({ root, signal, env: scoped }, use);
+				return withSite({ root, signal, env: siteEnv }, use);
 			});
 		} finally {
 			release();
