@@ -9,6 +9,7 @@ const {
 	localBin,
 	localSource,
 	readJson,
+	siteCommand,
 	siteConfig,
 } = require('./check-site.js');
 
@@ -23,20 +24,15 @@ function pluginDirectory(toolkit) {
 }
 
 function runPHPUnit({ root, toolkit, signal }, env, args) {
-	return requireSuccess(
+	const [bin, ...prefix] = siteCommand(
+		env,
 		localBin(root, 'wp-env'),
-		[
-			'--config',
-			env.NK_CHECK_WP_CONFIG,
-			'run',
-			`--env-cwd=${pluginDirectory(toolkit)}`,
-			'wordpress',
-			'--',
-			'vendor/bin/phpunit',
-			'-c',
-			'phpunit.xml.dist',
-			...args,
-		],
+		'wordpress',
+		pluginDirectory(toolkit)
+	);
+	return requireSuccess(
+		bin,
+		[...prefix, 'vendor/bin/phpunit', '-c', 'phpunit.xml.dist', ...args],
 		{ cwd: root, env, signal }
 	);
 }
@@ -128,25 +124,28 @@ async function runPHPCS(context, args, withSite) {
 	const directory = target || pluginDirectory(toolkit);
 	console.error('Running PHPCS in Docker.');
 	return withSite(async (siteEnv) => {
-		const commandArgs = [
-			'--config',
-			siteEnv.NK_CHECK_WP_CONFIG,
-			'run',
-			`--env-cwd=${directory}`,
+		const [bin, ...commandArgs] = siteCommand(
+			siteEnv,
+			localBin(root, 'wp-env'),
 			'cli',
-			'--',
-			'composer',
-		];
-		const wpEnv = localBin(root, 'wp-env');
+			directory
+		);
 		const options = { cwd: root, env: siteEnv, signal };
 		await requireSuccess(
-			wpEnv,
-			[...commandArgs, 'install', '--no-interaction'],
+			bin,
+			[...commandArgs, 'composer', 'install', '--no-interaction'],
 			options
 		);
 		await requireSuccess(
-			wpEnv,
-			[...commandArgs, 'run-script', script, '--', ...args.forward],
+			bin,
+			[
+				...commandArgs,
+				'composer',
+				'run-script',
+				script,
+				'--',
+				...args.forward,
+			],
 			options
 		);
 	});

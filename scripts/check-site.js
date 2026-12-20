@@ -170,6 +170,37 @@ function isolatedConfig(root, folder, input) {
 	return config;
 }
 
+// wp-env run resolves the latest WordPress version over HTTP on every call.
+// For our own commands the site is already running and the cwd is known.
+function siteCommand(env, wpEnv, container, directory = '') {
+	const compose = env.NK_CHECK_COMPOSE;
+	if (env.NK_CHECK_WP_CONFIG && compose && fs.existsSync(compose)) {
+		return [
+			'docker',
+			'compose',
+			'-f',
+			compose,
+			'exec',
+			'-w',
+			path.posix.join('/var/www/html', directory),
+			'--user',
+			`${process.getuid()}:${process.getgid()}`,
+			...(!process.stdin.isTTY || !process.stdout.isTTY || !directory
+				? ['-T']
+				: []),
+			container,
+		];
+	}
+	return [
+		wpEnv,
+		...(env.NK_CHECK_WP_CONFIG ? ['--config', env.NK_CHECK_WP_CONFIG] : []),
+		'run',
+		...(directory ? [`--env-cwd=${directory}`] : []),
+		container,
+		...(directory ? ['--'] : []),
+	];
+}
+
 async function withSite({ root, signal, env }, work) {
 	const wpEnv = localBin(root, 'wp-env');
 	const { version } = readJson(
@@ -258,6 +289,9 @@ async function startSite(
 			.update(configPath)
 			.digest('hex');
 		const workdir = path.join(wpHome, digest);
+		if (process.platform !== 'win32' && version.startsWith('12.')) {
+			siteEnv.NK_CHECK_COMPOSE = path.join(workdir, 'docker-compose.yml');
+		}
 		// wp-env bind-mounts both trees at runtime. The classic Docker builder
 		// otherwise sends them to the daemon twice, even on cache hits.
 		fs.mkdirSync(workdir, { recursive: true });
@@ -431,6 +465,7 @@ module.exports = {
 	localBin,
 	localSource,
 	readJson,
+	siteCommand,
 	siteConfig,
 	withSite,
 };
