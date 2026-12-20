@@ -24,7 +24,7 @@ const HELP = `Usage:
   nk-check run -- <command> [args...]
   nk-check test -- <command> [args...]
   nk-check phpunit -- [PHPUnit args...]
-  nk-check playwright [--config <file>] [--shards=2] -- [Playwright args...]
+  nk-check playwright [--config <file>] [--shards=2 [--php]] -- [Playwright args...]
   nk-check phpcs [--host] -- [PHPCS args...]
   nk-check play [--port <port>] -- [--wp <version>] [--php <version>]`;
 
@@ -33,7 +33,7 @@ function parse([name, ...args]) {
 		run: [],
 		test: [],
 		phpunit: [],
-		playwright: ['config', 'shards'],
+		playwright: ['config', 'shards', 'php'],
 		phpcs: ['host'],
 		play: ['port'],
 	};
@@ -51,8 +51,9 @@ function parse([name, ...args]) {
 		if (!allowed[name].includes(key)) {
 			throw new Error(`Unexpected argument "${arg}".\n${HELP}`);
 		}
-		if (key === 'host' && inline === undefined) {
-			options.host = true;
+		if (key === 'php' && inline !== undefined) throw new Error(HELP);
+		if ((key === 'php' || key === 'host') && inline === undefined) {
+			options[key] = true;
 			continue;
 		}
 		const value = inline ?? args[++index];
@@ -69,6 +70,12 @@ function parse([name, ...args]) {
 		options.shards = 1;
 	}
 
+	if (
+		options.php &&
+		(options.shards !== 2 || options.forward.includes('--list'))
+	) {
+		throw new Error('Use --php with a two-shard Playwright run.');
+	}
 	if (name === 'play') {
 		if (
 			options.port &&
@@ -203,10 +210,13 @@ async function run(options, signal) {
 			function runShard(env, index) {
 				// Release the barrier even if one site fails before its callback.
 				return withSite(
-					{ root, signal, env },
+					{ root, signal, env, php: options.php && index === 0 },
 					async (siteEnv, folder) => {
-						if (env.CI || ++ready === pair.length) resume();
+						ready++;
+						if ((env.CI && !options.php) || ready === pair.length)
+							resume();
 						await prepared;
+						if (options.php && ready !== pair.length) return;
 						return runPlaywright(
 							context,
 							siteEnv,
