@@ -497,6 +497,51 @@ test('cleanup continues when one Compose project fails to stop', async (t) => {
 	assert.deepEqual(fs.readdirSync(f.tmp), ['site-failed']);
 });
 
+test('plugin archives do not disable the core cache or collide with it', async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	const cache = path.join(
+		f.root,
+		'node_modules/.cache/nk-plugin-toolkit/12.2.0'
+	);
+	fs.mkdirSync(cache, { recursive: true });
+	for (const args of [
+		['init'],
+		[
+			'-c',
+			'user.email=test@example.org',
+			'-c',
+			'user.name=Test',
+			'commit',
+			'--allow-empty',
+			'-m',
+			'core',
+		],
+	]) {
+		const result = spawnSync('git', args, { cwd: cache });
+		assert.equal(result.status, 0, result.stderr.toString());
+	}
+	fs.renameSync(path.join(cache, '.git'), path.join(cache, 'WordPress'));
+	for (const [archive, reuse] of [
+		['wordpress-importer.0.9.7.zip', true],
+		['wordpress.6.8.zip', false],
+		['wordpress-phpunit.zip', false],
+	]) {
+		const source = `https://downloads.wordpress.org/plugin/${archive}`;
+		f.write(
+			'.wp-env.override.json',
+			JSON.stringify({
+				mappings: { 'wp-content/plugins/helper': source },
+			})
+		);
+		const result = await f.start(['test', '--', node, '-e', '']).closed;
+		assert.equal(result.status, 0, result.output);
+		const start = f.events().at(-2);
+		assert.equal(start[4].cache, reuse, archive);
+		assert.equal(start[3].mappings['wp-content/plugins/helper'], source);
+	}
+});
+
 test('a custom core uses its own source and drops inherited site and Git settings', async (t) => {
 	const f = await fixture(t);
 	wordpress(f);

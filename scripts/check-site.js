@@ -71,6 +71,19 @@ function localSource(value, cwd) {
 	return null;
 }
 
+function canSeedAlongside(source, root) {
+	if (localSource(source, root)) {
+		return true;
+	}
+	// wp-env extracts versioned archives into the unversioned slug directory.
+	// Avoid both Git directories even on case-insensitive filesystems.
+	const archive =
+		/^https:\/\/downloads\.wordpress\.org\/(?:plugin|theme)\/([a-z0-9_-]+)(?:\.\d+)*\.zip$/.exec(
+			source
+		);
+	return archive && !['wordpress', 'wordpress-phpunit'].includes(archive[1]);
+}
+
 function ensureIsolatedUploads(config) {
 	for (const target of Object.keys(config.mappings)) {
 		const name = path.posix
@@ -252,7 +265,7 @@ async function startSite(
 			!env.CI &&
 			(!selectedCore ||
 				/^WordPress\/WordPress(?:#.+)?$/.test(selectedCore)) &&
-			sources.every((source) => localSource(source, root));
+			sources.every((source) => canSeedAlongside(source, root));
 		if (reuseSources) {
 			fs.mkdirSync(workdir, { recursive: true });
 			await seedRepositories(cache, workdir, signal, siteEnv);
