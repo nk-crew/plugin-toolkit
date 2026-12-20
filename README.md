@@ -208,6 +208,11 @@ share the parent's slot. CI jobs manage their own capacity. If Oner is
 installed at `~/work/oner`, the runner also honors its memory gate. Set
 `NK_DEVSERVER_GATE` to the path to `devservers.mjs` for another installation.
 
+Docker network changes can interrupt Chromium requests. Local checks use
+loopback ports 46172 and 46173 to keep site startup and teardown out of
+the other slot's Playwright run. Two sites can still start together, and
+both browsers can run at once. A late start waits for the active browser.
+
 Each checkout runs one check group at a time. A two-shard group shares that
 checkout's turn and takes one machine slot per site. This keeps dependency
 installs from racing with another check in the same checkout. Playground

@@ -174,7 +174,7 @@ async function acquire(ports, signal, waitMessage, ready = () => true) {
 			let admitted = false;
 			try {
 				signal.throwIfAborted();
-				admitted = await ready();
+				admitted = await ready(port);
 				if (admitted) {
 					return () => server.close();
 				}
@@ -200,15 +200,17 @@ async function availablePort() {
 	return port;
 }
 
-async function localSlot(signal, cwd, gate) {
+async function localSlot(signal, cwd, env) {
 	if (process.env.CI) {
 		return () => {};
 	}
+	const gate = env.NK_DEVSERVER_GATE;
 	return acquire(
 		SLOT_PORTS,
 		signal,
 		'Waiting for a local check slot and available memory.',
-		async () => {
+		async (port) => {
+			env.NK_CHECK_SLOT = String(SLOT_PORTS.indexOf(port));
 			if (!gate) {
 				return true;
 			}
@@ -224,6 +226,29 @@ async function localSlot(signal, cwd, gate) {
 			return status === 0;
 		}
 	);
+}
+
+// A Docker bridge change can abort Chromium requests in the other slot.
+// Each browser holds its own port; Docker takes the opposite port. Two
+// starts or two browsers can overlap, and nobody waits holding both ports.
+async function withNetworkPhase(env, phase, signal, work) {
+	if (env.CI || env.NK_CHECK_SLOT === undefined) {
+		return work();
+	}
+	const slot = Number(env.NK_CHECK_SLOT);
+	const browser = phase === 'browser';
+	const release = await acquire(
+		[46172 + (browser ? slot : 1 - slot)],
+		signal,
+		browser
+			? 'Waiting for Docker network changes to finish.'
+			: 'Waiting for Playwright before changing Docker networks.'
+	);
+	try {
+		return await work();
+	} finally {
+		release();
+	}
 }
 
 async function reserveSitePort(signal) {
@@ -256,4 +281,5 @@ module.exports = {
 	requireSuccess,
 	reserveSitePort,
 	signalProcess,
+	withNetworkPhase,
 };

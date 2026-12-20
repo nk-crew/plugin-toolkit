@@ -5,8 +5,10 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const {
 	command,
+	localSlot,
 	requireSuccess,
 	reserveSitePort,
+	withNetworkPhase,
 } = require('./check-process.js');
 const { cacheRepositories, seedRepositories } = require('./check-sources.js');
 
@@ -337,11 +339,13 @@ async function startSite(
 			);
 		}, 30000);
 		try {
-			await requireSuccess(wpEnv, ['start', '--config', configPath], {
-				cwd: root,
-				env: siteEnv,
-				signal,
-			});
+			await withNetworkPhase(env, 'docker', signal, () =>
+				requireSuccess(wpEnv, ['start', '--config', configPath], {
+					cwd: root,
+					env: siteEnv,
+					signal,
+				})
+			);
 			await waitForSite(baseURL, signal);
 		} finally {
 			clearInterval(progress);
@@ -417,37 +421,45 @@ async function cleanupSite(folder, root, env) {
 	for (const entry of entries) {
 		const compose = path.join(wpHome, entry, 'docker-compose.yml');
 		if (fs.existsSync(compose)) {
-			try {
-				const args = ['compose', '-f', compose];
-				const options = { cwd: root, env: siteEnv };
-				// wp-env keeps cli alive with a sleep loop that ignores SIGTERM.
-				// Always run down, with the normal grace period for Apache and MariaDB.
-				await command(
-					'docker',
-					[...args, 'stop', '--timeout', '0', 'cli'],
-					options
-				).catch((error) => console.error(error.message));
-				await requireSuccess(
-					'docker',
-					[
-						...args,
-						'down',
-						'--volumes',
-						'--remove-orphans',
-						'--rmi',
-						'local',
-					],
-					options
-				);
-			} catch (error) {
-				throw new Error(
-					`Could not clean up ${siteEnv.COMPOSE_PROJECT_NAME}. Its Compose file is ${compose}.`,
-					{ cause: error }
-				);
-			}
+			await withNetworkPhase(
+				env,
+				'docker',
+				new AbortController().signal,
+				async () => {
+					try {
+						const args = ['compose', '-f', compose];
+						const options = { cwd: root, env: siteEnv };
+						// wp-env keeps cli alive with a sleep loop that ignores SIGTERM.
+						// Always run down, with the normal grace period for Apache and MariaDB.
+						await command(
+							'docker',
+							[...args, 'stop', '--timeout', '0', 'cli'],
+							options
+						).catch((error) => console.error(error.message));
+						await requireSuccess(
+							'docker',
+							[
+								...args,
+								'down',
+								'--volumes',
+								'--remove-orphans',
+								'--rmi',
+								'local',
+							],
+							options
+						);
+					} catch (error) {
+						throw new Error(
+							`Could not clean up ${siteEnv.COMPOSE_PROJECT_NAME}. Its Compose file is ${compose}.`,
+							{ cause: error }
+						);
+					}
+				}
+			);
 		}
 	}
-	fs.rmSync(folder, { recursive: true, force: true });
+	// Keep answering checkout lease probes while removing both source trees.
+	await fs.promises.rm(folder, { recursive: true, force: true });
 }
 
 async function cleanupChecks(directory, root) {
@@ -457,9 +469,22 @@ async function cleanupChecks(directory, root) {
 			(entry) => entry.isDirectory() && entry.name.startsWith('site-')
 		);
 	const cleanups = await Promise.allSettled(
-		entries.map((entry) =>
-			cleanupSite(path.join(directory, entry.name), root, process.env)
-		)
+		entries.map(async (entry) => {
+			// A dead worker no longer owns its slot. Rejoin before touching
+			// Docker, without waiting for memory to free up to remove a site.
+			const env = { ...process.env };
+			delete env.NK_DEVSERVER_GATE;
+			const release = await localSlot(
+				new AbortController().signal,
+				root,
+				env
+			);
+			try {
+				await cleanupSite(path.join(directory, entry.name), root, env);
+			} finally {
+				release();
+			}
+		})
 	);
 	const failures = cleanups.filter((result) => result.status === 'rejected');
 	if (failures.length) {
