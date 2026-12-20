@@ -3,7 +3,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
-const { requireSuccess, reserveSitePort } = require('./check-process.js');
+const {
+	command,
+	requireSuccess,
+	reserveSitePort,
+} = require('./check-process.js');
 const { cacheRepositories, seedRepositories } = require('./check-sources.js');
 
 function readJson(file, fallback) {
@@ -254,6 +258,13 @@ async function startSite(
 			.update(configPath)
 			.digest('hex');
 		const workdir = path.join(wpHome, digest);
+		// wp-env bind-mounts both trees at runtime. The classic Docker builder
+		// otherwise sends them to the daemon twice, even on cache hits.
+		fs.mkdirSync(workdir, { recursive: true });
+		fs.writeFileSync(
+			path.join(workdir, '.dockerignore'),
+			'WordPress\nWordPress-PHPUnit\n'
+		);
 		const selectedCore = env.WP_ENV_CORE || input.core;
 		const sources = [
 			...(input.plugins || []),
@@ -267,15 +278,29 @@ async function startSite(
 				/^WordPress\/WordPress(?:#.+)?$/.test(selectedCore)) &&
 			sources.every((source) => canSeedAlongside(source, root));
 		if (reuseSources) {
-			fs.mkdirSync(workdir, { recursive: true });
 			await seedRepositories(cache, workdir, signal, siteEnv);
 		}
-		await requireSuccess(wpEnv, ['start', '--config', configPath], {
-			cwd: root,
-			env: siteEnv,
-			signal,
-		});
-		await waitForSite(baseURL, signal);
+		const start = performance.now();
+		const elapsed = () => ((performance.now() - start) / 1000).toFixed(1);
+		console.error(
+			`Starting isolated WordPress on port ${port} with wp-env.`
+		);
+		const progress = setInterval(() => {
+			console.error(
+				`Waiting for wp-env on port ${port} (${elapsed()}s).`
+			);
+		}, 30000);
+		try {
+			await requireSuccess(wpEnv, ['start', '--config', configPath], {
+				cwd: root,
+				env: siteEnv,
+				signal,
+			});
+			await waitForSite(baseURL, signal);
+		} finally {
+			clearInterval(progress);
+		}
+		console.error(`WordPress ready on port ${port} (${elapsed()}s).`);
 		if (reuseSources) {
 			await cacheRepositories(cache, workdir, signal, siteEnv);
 		}
@@ -347,19 +372,26 @@ async function cleanupSite(folder, root, env) {
 		const compose = path.join(wpHome, entry, 'docker-compose.yml');
 		if (fs.existsSync(compose)) {
 			try {
+				const args = ['compose', '-f', compose];
+				const options = { cwd: root, env: siteEnv };
+				// wp-env keeps cli alive with a sleep loop that ignores SIGTERM.
+				// Always run down, with the normal grace period for Apache and MariaDB.
+				await command(
+					'docker',
+					[...args, 'stop', '--timeout', '0', 'cli'],
+					options
+				);
 				await requireSuccess(
 					'docker',
 					[
-						'compose',
-						'-f',
-						compose,
+						...args,
 						'down',
 						'--volumes',
 						'--remove-orphans',
 						'--rmi',
 						'local',
 					],
-					{ cwd: root, env: siteEnv }
+					options
 				);
 			} catch (error) {
 				throw new Error(

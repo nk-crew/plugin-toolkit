@@ -373,8 +373,13 @@ const { createHash } = require('node:crypto');
 		const path = require('node:path');
 		const env = process.env;
 		const pidFile = path.join(env.WP_ENV_HOME, 'pid');
+		if (process.argv.includes('stop')) {
+			fs.writeFileSync(path.join(env.WP_ENV_HOME, 'stop'), JSON.stringify(process.argv.slice(5)));
+			process.exit(env.FAIL_STARTUP ? 1 : 0);
+		}
 		if (fs.existsSync(pidFile)) process.kill(Number(fs.readFileSync(pidFile)), 'SIGTERM');
-		fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(['down', env.COMPOSE_PROJECT_NAME, process.argv.slice(2)]) + '\\n');
+		const stop = JSON.parse(fs.readFileSync(path.join(env.WP_ENV_HOME, 'stop'), 'utf8'));
+		fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(['down', env.COMPOSE_PROJECT_NAME, process.argv.slice(2), stop]) + '\\n');
 	`
 	);
 	fs.symlinkSync(
@@ -417,6 +422,9 @@ test('nested checks reuse one test site and keep the external site untouched', a
 		'check',
 	]);
 	assert.equal(down[1], start[1]);
+	assert.deepEqual(down[3], ['stop', '--timeout', '0', 'cli']);
+	assert.ok(down[2].includes('--volumes'));
+	assert.ok(!down[2].includes('--timeout'));
 	assert.equal(
 		fs.readFileSync(path.join(f.root, 'manual-site'), 'utf8'),
 		'external'
