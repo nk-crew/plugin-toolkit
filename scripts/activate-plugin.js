@@ -116,6 +116,7 @@ function findInactive(container) {
 	const listed = wpCli(container, [
 		'plugin',
 		'list',
+		...(process.env.NK_CHECK_COMPOSE ? ['--skip-update-check'] : []),
 		'--status=active',
 		'--field=name',
 		'--format=json',

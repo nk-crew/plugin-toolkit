@@ -192,6 +192,20 @@ Linked worktrees, non-Git copies and older releases use
 from that older cache, so delete both directories to start fresh. Each site
 fetches the requested revisions and gets fresh files and a new database.
 
+In a Linux Amp orb, standalone `nk-check phpunit` and `nk-check playwright`
+keep one site running per checkout between calls, even after a failed test.
+Before the next run the toolkit checks the installed files, clears uploads
+and caches, restores the database from before plugin activation, then
+activates the current checkout again. Changes to WordPress, PHP, mappings,
+site settings or installed files trigger a rebuild. Checkout files remain
+live mounts: tests must undo any writes to the repository itself.
+
+Use `NK_CHECK_FRESH=1 npm run check:phpunit` to discard the saved site and
+run once on a new site that gets removed afterwards. Reuse requires wp-env
+12.2 or 12.3, a standard single site and `nk-activate-plugins` as the start
+hook. CI, `nk-check test`, two-shard runs and custom setups still create
+disposable sites.
+
 In a test command group, `nk-wp-env start` reuses the already started site.
 Nested PHPUnit, Playwright and Docker PHPCS commands take turns on the
 shared database. Separate groups use separate sites. Playwright puts

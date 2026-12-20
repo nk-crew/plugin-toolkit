@@ -11,6 +11,7 @@ const {
 	withNetworkPhase,
 } = require('./check-process.js');
 const { cacheRepositories, seedRepositories } = require('./check-sources.js');
+const { warmSite, prepareSite } = require('./check-warm.js');
 
 function readJson(file, fallback) {
 	try {
@@ -203,7 +204,9 @@ function siteCommand(env, wpEnv, container, directory = '') {
 	];
 }
 
-async function withSite({ root, signal, env }, work) {
+const rebuild = Symbol('rebuild');
+
+async function withSite({ root, signal, env, focused }, work) {
 	const wpEnv = localBin(root, 'wp-env');
 	const { version } = readJson(
 		path.join(root, 'node_modules/@wordpress/env/package.json'),
@@ -220,20 +223,60 @@ async function withSite({ root, signal, env }, work) {
 	}
 
 	const input = siteConfig(root);
+	const context = { root, signal, env, wpEnv, input, version };
+	if (
+		focused &&
+		!env.CI &&
+		env.AMP_ORB === '1' &&
+		process.platform === 'linux'
+	) {
+		ensureIsolatedUploads(input);
+		const warm = await warmSite(root, input, version, env, signal);
+		const { folder, key } = warm;
+		if (fs.existsSync(folder)) {
+			let state;
+			try {
+				if (key) state = readJson(path.join(folder, 'ready.json'), {});
+			} catch (error) {
+				if (!(error instanceof SyntaxError)) throw error;
+			}
+			if (key && state?.key === key && Number.isInteger(state.port)) {
+				fs.unlinkSync(path.join(folder, 'ready.json'));
+				const result = await startSite(
+					{
+						...context,
+						folder,
+						warm,
+						port: state.port,
+						restore: true,
+					},
+					work
+				);
+				if (result !== rebuild) return result;
+			} else {
+				await cleanupSite(folder, root, env);
+			}
+		}
+		if (key) context.warm = warm;
+	}
 	const { port, release } = await reserveSitePort(signal);
 	try {
-		const folder = fs.mkdtempSync(path.join(env.NK_CHECK_TEMP, 'site-'));
-		return await startSite(
-			{ root, signal, env, folder, wpEnv, input, version, port },
-			work
-		);
+		const folder =
+			context.warm?.folder ||
+			fs.mkdtempSync(path.join(env.NK_CHECK_TEMP, 'site-'));
+		if (context.warm) {
+			fs.mkdirSync(folder, { mode: 0o700 });
+			// Docker volumes can outlive the temporary directory.
+			fs.writeFileSync(path.join(folder, 'project'), crypto.randomUUID());
+		}
+		return await startSite({ ...context, folder, port }, work);
 	} finally {
 		release();
 	}
 }
 
 async function startSite(
-	{ root, signal, env, folder, wpEnv, input, version, port },
+	{ root, signal, env, folder, wpEnv, input, version, port, warm, restore },
 	work
 ) {
 	const wpHome = path.join(folder, 'wp-env');
@@ -255,8 +298,10 @@ async function startSite(
 	}
 
 	let failure;
+	let keep = false;
 	try {
 		const config = isolatedConfig(root, folder, input);
+		if (warm) config.core = warm.selected;
 		config.config = {
 			...config.config,
 			WP_HOME: baseURL,
@@ -301,70 +346,109 @@ async function startSite(
 		if (process.platform !== 'win32' && version.startsWith('12.')) {
 			siteEnv.NK_CHECK_COMPOSE = path.join(workdir, 'docker-compose.yml');
 		}
-		// wp-env bind-mounts both trees at runtime. The classic Docker builder
-		// otherwise sends them to the daemon twice, even on cache hits.
-		fs.mkdirSync(workdir, { recursive: true });
-		fs.writeFileSync(
-			path.join(workdir, '.dockerignore'),
-			'WordPress\nWordPress-PHPUnit\n'
-		);
-		const selectedCore = env.WP_ENV_CORE || input.core;
-		const sources = [
-			...(input.plugins || []),
-			...(input.themes || []),
-			...Object.values(input.mappings),
-		];
-		// Different repos can have the same wp-env basename.
-		const reuseSources =
-			!env.CI &&
-			(!selectedCore ||
-				/^WordPress\/WordPress(?:#.+)?$/.test(selectedCore)) &&
-			sources.every((source) => canSeedAlongside(source, root));
-		if (reuseSources) {
-			await seedRepositories(
-				fs.existsSync(cache) ? cache : npmCache,
-				workdir,
-				signal,
-				siteEnv
+		if (restore) {
+			try {
+				await prepareSite(siteEnv, root, signal, true);
+			} catch (error) {
+				signal.throwIfAborted();
+				console.error(
+					`Rebuilding unavailable WordPress site: ${error.message}`
+				);
+				return rebuild;
+			}
+			console.error(`Restored isolated WordPress on port ${port}.`);
+		} else {
+			// wp-env bind-mounts both trees at runtime. The classic Docker builder
+			// otherwise sends them to the daemon twice, even on cache hits.
+			fs.mkdirSync(workdir, { recursive: true });
+			fs.writeFileSync(
+				path.join(workdir, '.dockerignore'),
+				'WordPress\nWordPress-PHPUnit\n'
 			);
-		}
-		const start = performance.now();
-		const elapsed = () => ((performance.now() - start) / 1000).toFixed(1);
-		console.error(
-			`Starting isolated WordPress on port ${port} with wp-env.`
-		);
-		const progress = setInterval(() => {
-			console.error(
-				`Waiting for wp-env on port ${port} (${elapsed()}s).`
-			);
-		}, 30000);
-		try {
-			await withNetworkPhase(env, 'docker', signal, () =>
-				requireSuccess(wpEnv, ['start', '--config', configPath], {
-					cwd: root,
-					env: siteEnv,
+			const selectedCore = env.WP_ENV_CORE || input.core;
+			const sources = [
+				...(input.plugins || []),
+				...(input.themes || []),
+				...Object.values(input.mappings),
+			];
+			// Different repos can have the same wp-env basename.
+			const reuseSources =
+				!env.CI &&
+				(!selectedCore ||
+					/^WordPress\/WordPress(?:#.+)?$/.test(selectedCore)) &&
+				sources.every((source) => canSeedAlongside(source, root));
+			if (reuseSources) {
+				await seedRepositories(
+					fs.existsSync(cache) ? cache : npmCache,
+					workdir,
 					signal,
-				})
+					siteEnv
+				);
+			}
+			const start = performance.now();
+			const elapsed = () =>
+				((performance.now() - start) / 1000).toFixed(1);
+			console.error(
+				`Starting isolated WordPress on port ${port} with wp-env.`
+			);
+			const progress = setInterval(() => {
+				console.error(
+					`Waiting for wp-env on port ${port} (${elapsed()}s).`
+				);
+			}, 30000);
+			try {
+				await withNetworkPhase(env, 'docker', signal, () =>
+					requireSuccess(
+						wpEnv,
+						[
+							'start',
+							'--config',
+							configPath,
+							...(warm ? ['--no-scripts'] : []),
+						],
+						{
+							cwd: root,
+							env: siteEnv,
+							signal,
+						}
+					)
+				);
+				if (warm) await prepareSite(siteEnv, root, signal, false);
+				else await waitForSite(baseURL, signal);
+			} finally {
+				clearInterval(progress);
+			}
+			console.error(`WordPress ready on port ${port} (${elapsed()}s).`);
+			if (reuseSources) {
+				await cacheRepositories(cache, workdir, signal, siteEnv);
+			}
+		}
+		if (warm) {
+			await requireSuccess(
+				process.execPath,
+				[path.join(__dirname, 'activate-plugin.js')],
+				{ cwd: root, env: siteEnv, signal }
 			);
 			await waitForSite(baseURL, signal);
-		} finally {
-			clearInterval(progress);
+			keep = true;
 		}
-		console.error(`WordPress ready on port ${port} (${elapsed()}s).`);
-		if (reuseSources) {
-			await cacheRepositories(cache, workdir, signal, siteEnv);
-		}
-		return await work(siteEnv, folder);
+		return await work(siteEnv, warm ? env.NK_CHECK_TEMP : folder);
 	} catch (error) {
 		failure = error;
 		throw error;
 	} finally {
-		await cleanupSite(folder, root, env).catch((error) => {
-			if (!failure) {
-				throw error;
-			}
-			console.error(error.message);
-		});
+		if (keep && !signal.aborted) {
+			const pending = path.join(folder, 'pending.json');
+			fs.writeFileSync(pending, JSON.stringify({ key: warm.key, port }));
+			fs.renameSync(pending, path.join(folder, 'ready.json'));
+		} else {
+			await cleanupSite(folder, root, env).catch((error) => {
+				if (!failure) {
+					throw error;
+				}
+				console.error(error.message);
+			});
+		}
 	}
 }
 
@@ -398,9 +482,11 @@ async function waitForSite(url, signal) {
 }
 
 function composeEnv(folder, env) {
+	const project = path.join(folder, 'project');
 	const id = crypto
 		.createHash('sha256')
 		.update(folder)
+		.update(fs.existsSync(project) ? fs.readFileSync(project) : '')
 		.digest('hex')
 		.slice(0, 24);
 	const result = {
