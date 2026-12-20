@@ -3,15 +3,15 @@
 /**
  * Thin `wp-env` wrapper that pins the ports for the current checkout.
  *
- * Everything else is passed through untouched, so `nk-wp-env run …` behaves
- * exactly like `wp-env run …`.
+ * Isolated checks already know which Compose project owns the CLI.
  */
 
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const { findProjectRoot, getPorts } = require('./env-ports.js');
 
-const args = process.argv.slice(2);
+let args = process.argv.slice(2);
+let bin = 'wp-env';
 const config = process.env.NK_CHECK_WP_CONFIG;
 const root = process.env.NK_CHECK_ROOT;
 let cwd = process.cwd();
@@ -47,13 +47,27 @@ if (config) {
 	if (container >= 0) {
 		args[container + 1] = args[container + 1].replace(/^tests-/, '');
 	}
-	args.unshift('--config', config);
+	// wp-env resolves the latest WordPress release online even for a running
+	// site. Leave option parsing and interactive commands to wp-env itself.
+	if (
+		!process.stdin.isTTY &&
+		args[1] === 'cli' &&
+		(args[2] === 'wp' || args[2] === 'php') &&
+		!args.slice(3).some((arg) => arg.startsWith('-') && arg !== '-r')
+	) {
+		const { siteCommand } = require('./check-site.js');
+		const [command, ...prefix] = siteCommand(process.env, bin, 'cli');
+		bin = command;
+		args = [...prefix, ...args.slice(2)];
+	} else {
+		args.unshift('--config', config);
+	}
 	cwd = root;
 }
 
 const { port, testsPort } = getPorts({ claim: process.argv[2] === 'start' });
 
-const child = spawn('wp-env', args, {
+const child = spawn(bin, args, {
 	cwd,
 	stdio: 'inherit',
 	shell: process.platform === 'win32',
@@ -65,7 +79,7 @@ const child = spawn('wp-env', args, {
 });
 
 child.on('error', (error) => {
-	console.error(`Failed to run wp-env: ${error.message}`);
+	console.error(`Failed to run ${bin}: ${error.message}`);
 	process.exit(1);
 });
 
