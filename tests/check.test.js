@@ -545,9 +545,7 @@ test('cleanup continues when one Compose project fails to stop', async (t) => {
 	assert.deepEqual(fs.readdirSync(f.tmp), ['site-failed']);
 });
 
-test('plugin archives do not disable the core cache or collide with it', async (t) => {
-	const f = await fixture(t);
-	wordpress(f);
+function cachedCore(f) {
 	const cache = path.join(
 		f.root,
 		'node_modules/.cache/nk-plugin-toolkit/12.2.0'
@@ -565,11 +563,37 @@ test('plugin archives do not disable the core cache or collide with it', async (
 			'-m',
 			'core',
 		],
+		[
+			'remote',
+			'add',
+			'origin',
+			'https://github.com/WordPress/WordPress.git',
+		],
 	]) {
 		const result = spawnSync('git', args, { cwd: cache });
 		assert.equal(result.status, 0, result.stderr.toString());
 	}
 	fs.renameSync(path.join(cache, '.git'), path.join(cache, 'WordPress'));
+	return cache;
+}
+
+test('a checkout can seed WordPress after npm replaces node_modules', async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	assert.equal(spawnSync('git', ['init'], { cwd: f.root }).status, 0);
+	const cache = cachedCore(f);
+	const first = await f.start(['test', '--', node, '-e', '']).closed;
+	assert.equal(first.status, 0, first.output);
+	fs.rmSync(cache, { recursive: true });
+	const second = await f.start(['test', '--', node, '-e', '']).closed;
+	assert.equal(second.status, 0, second.output);
+	assert.equal(f.events().at(-2)[4].cache, true);
+});
+
+test('plugin archives do not disable the core cache or collide with it', async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	cachedCore(f);
 	for (const [archive, reuse] of [
 		['wordpress-importer.0.9.7.zip', true],
 		['wordpress.6.8.zip', false],

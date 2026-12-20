@@ -278,11 +278,18 @@ async function startSite(
 			delete siteEnv[variable];
 		}
 		fs.writeFileSync(configPath, JSON.stringify(config));
-		const cache = path.join(
+		const npmCache = path.join(
 			root,
 			'node_modules/.cache/nk-plugin-toolkit',
 			version
 		);
+		// Keep Git objects checkout-local, but out of npm ci's deletion path.
+		const gitDir = path.join(root, '.git');
+		const cache = fs
+			.lstatSync(gitDir, { throwIfNoEntry: false })
+			?.isDirectory()
+			? path.join(gitDir, 'nk-plugin-toolkit', version)
+			: npmCache;
 		// wp-env honors its legacy hashed work directory when it already exists.
 		const digest = crypto
 			.createHash('md5')
@@ -312,7 +319,12 @@ async function startSite(
 				/^WordPress\/WordPress(?:#.+)?$/.test(selectedCore)) &&
 			sources.every((source) => canSeedAlongside(source, root));
 		if (reuseSources) {
-			await seedRepositories(cache, workdir, signal, siteEnv);
+			await seedRepositories(
+				fs.existsSync(cache) ? cache : npmCache,
+				workdir,
+				signal,
+				siteEnv
+			);
 		}
 		const start = performance.now();
 		const elapsed = () => ((performance.now() - start) / 1000).toFixed(1);
