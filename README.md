@@ -187,8 +187,9 @@ need the active site's container. Direct Docker lookups of a service named
 
 Local checks in a regular Git clone keep WordPress and PHPUnit Git metadata
 in `.git/nk-plugin-toolkit/` by wp-env version. `npm ci` leaves it in place.
-Delete that directory to discard the cache. Linked worktrees and non-Git
-copies use `node_modules/.cache/nk-plugin-toolkit/`. Each new site still
+Linked worktrees, non-Git copies and older releases use
+`node_modules/.cache/nk-plugin-toolkit/`. A clone can seed its first run
+from that older cache, so delete both directories to start fresh. Each site
 fetches the requested revisions and gets fresh files and a new database.
 
 In a test command group, `nk-wp-env start` reuses the already started site.
