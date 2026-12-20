@@ -216,7 +216,10 @@ The temporary auth state and site are removed when the group ends, including
 on failure and interruption. Manual `env:start` and its data belong to
 their own environment.
 
-Local commands wait for one of two machine-wide slots. The slots listen on
+Local commands wait for one of two machine-wide slots. A two-shard run waits
+for both slots together and starts the browsers after both sites are ready,
+so the first browser cannot block Docker from starting the second site.
+The slots listen on
 loopback ports 46170 and 46171 for the lifetime of the check. Nested commands
 share the parent's slot. CI jobs manage their own capacity. If Oner is
 installed at `~/work/oner`, the runner also honors its memory gate. Set

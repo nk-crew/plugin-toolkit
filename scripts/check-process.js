@@ -135,24 +135,42 @@ async function probeCheckOwner(port, signal) {
 	return owner;
 }
 
-async function acquire(ports, signal, waitMessage, ready = () => true) {
+async function acquire(
+	ports,
+	signal,
+	waitMessage,
+	ready = () => true,
+	companion
+) {
 	let announced = false;
 	let ownerResetSince;
 	for (;;) {
 		signal.throwIfAborted();
 		for (const port of ports) {
 			let server;
+			let second;
+			let pending = port;
+			const release = () => {
+				second?.close();
+				server?.close();
+			};
 			try {
 				server = await listen(port);
+				if (companion) {
+					pending = companion;
+					second = await listen(companion);
+				}
 			} catch (error) {
+				// Never wait for a busy slot while holding half a pair.
+				release();
 				if (error.code !== 'EADDRINUSE') {
 					throw error;
 				}
 				if (ports.length === 1) {
-					let checkOwner = await probeCheckOwner(port, signal);
+					let checkOwner = await probeCheckOwner(pending, signal);
 					if (checkOwner === null) {
 						// Closing a listener can reset a connection before it sends its signature.
-						checkOwner = await probeCheckOwner(port, signal);
+						checkOwner = await probeCheckOwner(pending, signal);
 					}
 					if (checkOwner === null) {
 						const now = performance.now();
@@ -163,7 +181,7 @@ async function acquire(ports, signal, waitMessage, ready = () => true) {
 					}
 					if (!checkOwner) {
 						throw new Error(
-							`The check coordination port ${port} is held by another service.`
+							`The check coordination port ${pending} is held by another service.`
 						);
 					}
 					ownerResetSince = undefined;
@@ -176,11 +194,11 @@ async function acquire(ports, signal, waitMessage, ready = () => true) {
 				signal.throwIfAborted();
 				admitted = await ready(port);
 				if (admitted) {
-					return () => server.close();
+					return release;
 				}
 			} finally {
 				if (!admitted) {
-					server.close();
+					release();
 				}
 			}
 			break;
@@ -200,20 +218,19 @@ async function availablePort() {
 	return port;
 }
 
-async function localSlot(signal, cwd, env) {
+async function localSlot(signal, cwd, env, peer) {
 	if (process.env.CI) {
 		return () => {};
 	}
 	const gate = env.NK_DEVSERVER_GATE;
 	return acquire(
-		SLOT_PORTS,
+		peer ? [SLOT_PORTS[0]] : SLOT_PORTS,
 		signal,
 		'Waiting for a local check slot and available memory.',
 		async (port) => {
 			env.NK_CHECK_SLOT = String(SLOT_PORTS.indexOf(port));
-			if (!gate) {
-				return true;
-			}
+			if (peer) peer.NK_CHECK_SLOT = '1';
+			if (!gate) return true;
 			const { status } = await command(process.execPath, [gate, 'gate'], {
 				cwd,
 				signal,
@@ -224,7 +241,8 @@ async function localSlot(signal, cwd, env) {
 				);
 			}
 			return status === 0;
-		}
+		},
+		peer && SLOT_PORTS[1]
 	);
 }
 
