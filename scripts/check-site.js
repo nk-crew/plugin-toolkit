@@ -380,7 +380,7 @@ async function cleanupSite(folder, root, env) {
 					'docker',
 					[...args, 'stop', '--timeout', '0', 'cli'],
 					options
-				);
+				).catch((error) => console.error(error.message));
 				await requireSuccess(
 					'docker',
 					[
