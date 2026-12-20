@@ -191,26 +191,42 @@ async function run(options, signal) {
 				);
 	try {
 		if (options.shards === 2) {
-			const shards = await Promise.allSettled(
-				[1, 2].map((index) =>
-					admit((site) =>
-						site((siteEnv, folder) =>
-							runPlaywright(
-								context,
-								siteEnv,
-								options,
-								[`--shard=${index}/2`],
-								folder
-							)
-						)
-					)
-				)
-			);
-			const failure = shards.find((shard) => shard.status === 'rejected');
-			if (failure) {
-				throw failure.reason;
+			const pair = [{ ...scoped }, { ...scoped }];
+			const release = await localSlot(signal, root, ...pair);
+			// Even with both slots, slow source preparation can let one browser
+			// block the other site's Docker start. Wait outside the network locks.
+			let ready = 0;
+			let resume;
+			const prepared = new Promise((resolve) => {
+				resume = resolve;
+			});
+			function runShard(env, index) {
+				// Release the barrier even if one site fails before its callback.
+				return withSite(
+					{ root, signal, env },
+					async (siteEnv, folder) => {
+						if (env.CI || ++ready === pair.length) resume();
+						await prepared;
+						return runPlaywright(
+							context,
+							siteEnv,
+							options,
+							[`--shard=${index + 1}/2`],
+							folder
+						);
+					}
+				).finally(resume);
 			}
-			return;
+			try {
+				const shards = await Promise.allSettled(pair.map(runShard));
+				const failure = shards.find(
+					(shard) => shard.status === 'rejected'
+				);
+				if (failure) throw failure.reason;
+				return;
+			} finally {
+				release();
+			}
 		}
 		await admit(async (site) => {
 			const [bin, ...args] = options.forward;
@@ -296,9 +312,9 @@ async function run(options, signal) {
 						'Use nk-check test to provide a site for nested checks.'
 					);
 				}
-				const focused =
-					options.shards === 1 &&
-					['phpunit', 'playwright'].includes(options.name);
+				const focused = ['phpunit', 'playwright'].includes(
+					options.name
+				);
 				return withSite({ root, signal, env: siteEnv, focused }, use);
 			});
 		} finally {

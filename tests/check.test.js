@@ -52,6 +52,12 @@ async function fixture(t) {
 			const port = ${JSON.stringify(ports)}[options?.port - 46170];
 			return listen.call(this, port ? { ...options, port } : options, ...args);
 		};
+		const net = require('node:net');
+		const connect = net.createConnection;
+		net.createConnection = function(options, ...args) {
+			const port = ${JSON.stringify(ports)}[options?.port - 46170];
+			return connect.call(this, port ? { ...options, port } : options, ...args);
+		};
 	`
 	);
 	const env = {
@@ -95,7 +101,7 @@ async function fixture(t) {
 				resolve({ status, signal, output });
 			});
 		});
-		return { child, closed };
+		return { child, closed, output: () => output };
 	}
 
 	t.after(async () => {
@@ -117,7 +123,7 @@ async function fixture(t) {
 			.split('\n')
 			.filter(Boolean)
 			.map(JSON.parse);
-	return { root, tmp, log, bin, binary, start, events, write };
+	return { root, tmp, log, bin, binary, start, events, write, ports };
 }
 
 async function until(predicate) {
@@ -355,7 +361,7 @@ const { createHash } = require('node:crypto');
 			wpConfig: config.core && fs.existsSync(path.join(config.core, 'wp-config.php')),
 			wpIncludes: config.core && fs.existsSync(path.join(config.core, 'wp-includes/index.php')),
 		}]);
-		if (env.FAIL_STARTUP) process.exit(19);
+		if (env.FAIL_STARTUP || (env.FAIL_SLOT && env.FAIL_SLOT === env.NK_CHECK_SLOT)) process.exit(19);
 		const child = spawn(process.execPath, ['-e',
 			'require("node:http").createServer((req, res) => res.end("WordPress")).listen(Number(process.env.WP_ENV_PORT), () => process.send("ready"));'
 		], { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
@@ -746,6 +752,42 @@ test('Playground listens on loopback', () => {
 	assert.equal(result.stdout.trim(), '127.0.0.1');
 });
 
+test('a foreign listener on the second slot fails a pair instead of waiting forever', {
+	timeout: 5000,
+}, async (t) => {
+	const f = await fixture(t);
+	const server = net.createServer((socket) =>
+		socket.end('unrelated service')
+	);
+	server.listen(f.ports[1], '127.0.0.1');
+	await once(server, 'listening');
+	t.after(() => server.close());
+	const result = await f.start(['playwright', '--shards=2']).closed;
+	assert.equal(result.status, 1, result.output);
+	assert.match(
+		result.output,
+		/coordination port 46171 is held by another service/
+	);
+});
+
+test('a failed site releases its sibling and fails the pair', {
+	timeout: 10000,
+}, async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	f.binary(
+		'playwright',
+		`require('node:fs').appendFileSync(process.env.FIXTURE_LOG, '["ran"]\\n');`
+	);
+	const result = await f.start(['playwright', '--shards=2'], {
+		FAIL_SLOT: '1',
+	}).closed;
+	assert.equal(result.status, 19, result.output);
+	assert.equal(f.events().filter(([event]) => event === 'ran').length, 1);
+	assert.equal(f.events().filter(([event]) => event === 'down').length, 2);
+	assert.deepEqual(fs.readdirSync(f.tmp), []);
+});
+
 test('parallel Playwright shards own different ports, reports, auth and results', async (t) => {
 	const f = await fixture(t);
 	wordpress(f);
@@ -773,7 +815,23 @@ test('parallel Playwright shards own different ports, reports, auth and results'
 		}, 20);
 	`
 	);
-	const result = await f.start(['playwright', '--shards=2']).closed;
+	const other = path.join(f.root, 'other');
+	fs.mkdirSync(other);
+	f.write('other/package.json', '{}');
+	const held = f.start(
+		['run', '--', node, '-e', workload, 'other'],
+		{},
+		other
+	);
+	await until(() => f.events().length === 1);
+	const pair = f.start(['playwright', '--shards=2']);
+	await until(() => pair.output().includes('Waiting for a local check slot'));
+	await delay(600);
+	const early = f.events().filter(([event]) => event === 'start');
+	held.child.kill('SIGTERM');
+	await held.closed;
+	const result = await pair.closed;
+	assert.equal(early.length, 0, result.output);
 	assert.equal(result.status, 0, result.output);
 	const phases = f.events().map(([event]) => event);
 	assert.ok(
