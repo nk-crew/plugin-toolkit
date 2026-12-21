@@ -62,7 +62,11 @@
 		"access": "public"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.6.11"
+		"@biomejs/biome": "^2.6.11",
+		"@wordpress/stylelint-config": "^28.0.1",
+		"postcss-scss": "^4.0.9",
+		"stylelint": "^18.2.0",
+		"stylelint-scss": "^7.5.0"
 	},
 	"packageManager": "pnpm@12.30.1"
 }

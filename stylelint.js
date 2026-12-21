@@ -1,8 +1,8 @@
 /**
  * Shared stylelint configuration.
  *
- * Stylelint still owns SCSS: Biome does not parse it yet. Once Biome ships SCSS
- * support this file, and stylelint itself, can go.
+ * Stylelint still owns SCSS: Biome 2.6 parses it, but ports only a third of
+ * the WordPress CSS standards this config enforces.
  */
 
 module.exports = {
@@ -22,7 +22,6 @@ module.exports = {
 		'scss/at-extend-no-missing-placeholder': null,
 		'scss/at-if-closing-brace-newline-after': null,
 		'scss/at-if-closing-brace-space-after': null,
-		'scss/at-import-partial-extension': null,
 		'scss/comment-no-empty': null,
 		'scss/load-partial-extension': null,
 		'scss/no-global-function-names': null,
