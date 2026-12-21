@@ -240,7 +240,12 @@ check('worktrees whose paths collide still get their own ports', () => {
 		);
 
 		// Fill every pair, then start one more worktree while only one of
-		// the holders is stopped.
+		// the holders is stopped. The worktrees above are removed first:
+		// claims made within one tick of the file clock share a start time,
+		// so a fast machine could not tell which of them started first.
+		for (const name of ['b', 'c', 'd']) {
+			fs.rmSync(path.join(base, 'git', name), { recursive: true });
+		}
 		const holders = Array.from({ length: 40 }, (_, i) =>
 			claim(`/worktrees/full-${i}`, owner(`full-${i}`))
 		);
