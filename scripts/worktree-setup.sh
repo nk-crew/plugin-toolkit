@@ -43,12 +43,20 @@ if [ -f .gitmodules ]; then
 	git submodule update --init --recursive
 fi
 
-step 'Installing npm dependencies'
-if [ -f package-lock.json ]; then
-	npm ci
+# The checkout's lockfile names its package manager.
+if [ -f pnpm-lock.yaml ]; then
+	pm=pnpm
+	install=(pnpm install --frozen-lockfile)
+elif [ -f package-lock.json ]; then
+	pm=npm
+	install=(npm ci)
 else
-	npm install
+	pm=npm
+	install=(npm install)
 fi
+
+step "Installing $pm dependencies"
+"${install[@]}"
 
 # `postinstall` already runs composer in most of the repos, but not every
 # checkout gets there cleanly.
@@ -59,11 +67,11 @@ fi
 
 if [ "$START_ENV" -eq 1 ]; then
 	step 'Starting WordPress'
-	npm run env:start
+	"$pm" run env:start
 
 	step 'Ready'
-	npm run env:ports
+	"$pm" run env:ports
 else
 	step 'Ready (environment not started)'
-	echo 'Run "npm run env:start" when you need WordPress.'
+	echo "Run \"$pm run env:start\" when you need WordPress."
 fi

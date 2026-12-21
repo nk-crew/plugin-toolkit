@@ -1,6 +1,6 @@
 {
 	"name": "@nk-crew/plugin-toolkit",
-	"version": "0.7.5",
+	"version": "0.8.0",
 	"description": "Shared development tooling for the nk-crew WordPress plugins",
 	"license": "MIT",
 	"author": "nK <https://nkdev.info>",
@@ -43,7 +43,7 @@
 		"micromatch": "^4.0.8"
 	},
 	"peerDependencies": {
-		"@biomejs/biome": ">=2.5.0",
+		"@biomejs/biome": ">=2.6.0",
 		"@playwright/test": ">=1.40.0",
 		"@wordpress/env": ">=9.0.0"
 	},
@@ -62,6 +62,7 @@
 		"access": "public"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.5.7"
-	}
+		"@biomejs/biome": "^2.6.11"
+	},
+	"packageManager": "pnpm@12.30.1"
 }

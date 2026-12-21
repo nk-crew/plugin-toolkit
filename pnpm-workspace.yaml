@@ -1,0 +1,2 @@
+# The peers are optional: each plugin installs its own, and the toolkit tests stub them.
+autoInstallPeers: false
