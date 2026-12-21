@@ -43,6 +43,7 @@ jobs:
           const now=new Date();fs.utimesSync(f,now,now);console.log("after now skew ms",fs.statSync(f).mtimeMs-Date.now());
           console.log("tmpdir",os.tmpdir());'
       - run: pnpm install --frozen-lockfile
+      - run: node tests/self-test.cjs 2>&1 | grep -E 'DEBUG|FAIL' || true
 
       - run: pnpm run lint
 
