@@ -18,12 +18,8 @@ jobs:
   # The same lint + test pair the publish workflow gates on, run before the
   # merge rather than after the tag. Until now nothing checked a pull request,
   # so a change could only fail once it was already on its way to npm.
-  #
-  # ubuntu-latest, not a Blacksmith runner: this repo is public, so these
-  # minutes are free, and the job is short enough that a faster runner would
-  # save nothing worth paying for.
   verify:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2604
     timeout-minutes: 10
 
     steps:
@@ -33,7 +29,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
