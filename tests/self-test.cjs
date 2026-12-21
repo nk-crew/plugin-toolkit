@@ -101,7 +101,7 @@ check('lint-staged factory filters generated paths', () => {
 		path.join(root, 'lint-staged.js')
 	);
 	const config = createLintStagedConfig();
-	const result = config['**/*.{js,jsx,json,jsonc}']([
+	const result = config['**/*.{js,jsx,json,jsonc,yml,yaml}']([
 		'assets/a.js',
 		'build/b.js',
 		'core-plugin/c.js',
@@ -114,6 +114,24 @@ check('lint-staged factory filters generated paths', () => {
 		'submodule was not filtered'
 	);
 });
+
+check(
+	'lint-staged hands staged YAML to Biome, which checks it since 2.6',
+	() => {
+		const micromatch = require('micromatch');
+		const { createLintStagedConfig } = require(
+			path.join(root, 'lint-staged.js')
+		);
+		const config = createLintStagedConfig();
+		const file = '.github/workflows/ci.yml';
+		const globs = Object.keys(config).filter((glob) =>
+			micromatch.isMatch(file, glob, { dot: true })
+		);
+		assert.equal(globs.length, 1, `no task picks up ${file}`);
+		const command = config[globs[0]]([file]);
+		assert.match(String(command), /^biome check .*ci\.yml$/);
+	}
+);
 
 check(
 	'lint-staged ignores match inside the checkout, not its ancestors',

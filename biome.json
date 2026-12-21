@@ -1,5 +1,5 @@
 {
-	"$schema": "https://biomejs.dev/schemas/2.5.7/schema.json",
+	"$schema": "https://biomejs.dev/schemas/2.6.11/schema.json",
 	"vcs": {
 		"enabled": true,
 		"clientKind": "git",
@@ -28,7 +28,10 @@
 			"!**/*.min.js",
 			"!**/*.min.css",
 			"!**/*.svg",
-			"!**/package-lock.json"
+			"!**/package-lock.json",
+			"!**/pnpm-lock.yaml",
+			"!**/*.scss",
+			"!**/*.md"
 		]
 	},
 	"formatter": {
@@ -51,6 +54,11 @@
 	"json": {
 		"parser": {
 			"allowComments": true
+		}
+	},
+	"yaml": {
+		"formatter": {
+			"indentWidth": 2
 		}
 	},
 	"assist": {

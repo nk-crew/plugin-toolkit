@@ -1,7 +1,7 @@
 /**
  * Shared lint-staged configuration.
  *
- * Biome owns JS and JSON, stylelint owns SCSS, composer owns PHP.
+ * Biome owns JS, JSON and YAML, stylelint owns SCSS, composer owns PHP.
  */
 
 const path = require('node:path');
@@ -45,7 +45,7 @@ function createLintStagedConfig({ ignore = [] } = {}) {
 	return {
 		'**/*.php': run('composer run-script lint'),
 		'**/*.{css,scss}': run('stylelint --custom-syntax postcss-scss'),
-		'**/*.{js,jsx,json,jsonc}': run(
+		'**/*.{js,jsx,json,jsonc,yml,yaml}': run(
 			'biome check --write --no-errors-on-unmatched --files-ignore-unknown=true'
 		),
 	};

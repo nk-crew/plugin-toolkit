@@ -144,8 +144,9 @@ WordPress keeps a fixed name regardless of what the checkout is called. Order in
 `nkPluginToolkit.plugins` matters — the plugin itself first, then any test
 helper that inspects it.
 
-`nk-worktree-setup` prepares a fresh checkout: submodules, npm, composer, and a
-running environment.
+`nk-worktree-setup` prepares a fresh checkout: submodules, dependencies with
+pnpm or npm (whichever lockfile the plugin has), composer, and a running
+environment.
 
 ## Local checks
 
@@ -196,7 +197,7 @@ need the active site's container. Direct Docker lookups of a service named
 `tests-cli` are specific to the two-site manual environment.
 
 Local checks in a regular Git clone keep WordPress and PHPUnit Git metadata
-in `.git/nk-plugin-toolkit/` by wp-env version. `npm ci` leaves it in place.
+in `.git/nk-plugin-toolkit/` by wp-env version. A clean install leaves it in place.
 Linked worktrees, non-Git copies and older releases use
 `node_modules/.cache/nk-plugin-toolkit/`. A clone can seed its first run
 from that older cache, so delete both directories to start fresh. Each site
