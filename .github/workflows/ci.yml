@@ -32,18 +32,7 @@ jobs:
           node-version: 26
           cache: pnpm
 
-      - name: debug fs clock
-        run: |
-          df -hT "${RUNNER_TEMP:-/tmp}" /tmp | cat
-          node -e '
-          const fs=require("fs"),os=require("os"),path=require("path");
-          const d=fs.mkdtempSync(path.join(os.tmpdir(),"x"));const f=path.join(d,"a");
-          const t0=Date.now();fs.writeFileSync(f,"x");console.log("create skew ms",fs.statSync(f).mtimeMs-t0);
-          const old=new Date(Date.now()-60000);fs.utimesSync(f,old,old);console.log("after old skew ms",fs.statSync(f).mtimeMs-Date.now());
-          const now=new Date();fs.utimesSync(f,now,now);console.log("after now skew ms",fs.statSync(f).mtimeMs-Date.now());
-          console.log("tmpdir",os.tmpdir());'
       - run: pnpm install --frozen-lockfile
-      - run: node tests/self-test.cjs 2>&1 | grep -E 'DEBUG|FAIL' || true
 
       - run: pnpm run lint
 
