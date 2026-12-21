@@ -258,6 +258,10 @@ check('worktrees whose paths collide still get their own ports', () => {
 				);
 			}
 		});
+		{
+			const recs = fs.readdirSync(claimsDir).filter((n) => /^\d+$/.test(n)).map((n) => [n, fs.readFileSync(path.join(claimsDir, n), 'utf-8').trim().split('/').pop(), Math.round(fs.statSync(path.join(claimsDir, n)).mtimeMs - Date.now())]);
+			console.error('DEBUG', holders[3].port, JSON.stringify(recs));
+		}
 		assert.equal(
 			claim('/worktrees/next', owner('next')).port,
 			holders[3].port,
