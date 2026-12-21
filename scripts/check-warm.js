@@ -28,7 +28,7 @@ async function warmSite(root, input, version, env, signal) {
 	const core = env.WP_ENV_CORE || input.core;
 	if (
 		env.NK_CHECK_FRESH === '1' ||
-		!/^12\.[23]\./.test(version) ||
+		!/^12\.[2-4]\./.test(version) ||
 		(core && !/^WordPress\/WordPress#\d+\.\d+(?:\.\d+)?$/.test(core)) ||
 		input.lifecycleScripts.afterStart !== 'nk-activate-plugins' ||
 		env.WP_ENV_LIFECYCLE_SCRIPT_AFTER_START !== undefined ||
