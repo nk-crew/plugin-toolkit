@@ -33,7 +33,8 @@ const customConfig = args.includes('--config')
 	: undefined;
 const SITE_IMAGE = 'nk-check-site';
 const cachedSources = process.env.NK_CHECK_SOURCES;
-const disposable = Boolean(process.env.NK_CHECK_WP_CONFIG || process.env.CI);
+const isolated = Boolean(process.env.NK_CHECK_WP_CONFIG);
+let disposable = isolated || Boolean(process.env.CI);
 
 const projectRoot = findProjectRoot();
 const wpEnvRoot = fs.realpathSync(
@@ -256,6 +257,21 @@ async function prepareImages(config, compose, images) {
 	);
 }
 
+const extracted = [];
+
+async function extractCached(name, tag, target, subpath) {
+	const found = await extractRelease(
+		path.join(cachedSources, name),
+		tag,
+		target,
+		subpath
+	);
+	if (found) {
+		extracted.push(target);
+	}
+	return found;
+}
+
 /**
  * Downloads every source once. A new checkout gets the one ref it needs;
  * wp-env clones every branch and then fetches every tag.
@@ -270,7 +286,8 @@ async function downloadSources(config) {
 			...Object.values(env.mappings),
 			env.coreSource,
 		]) {
-			if (source?.url) {
+			// Like wp-env, which has one directory per address.
+			if (source?.url && !sources.has(source.url)) {
 				sources.set(source.url, source);
 			}
 		}
@@ -284,11 +301,7 @@ async function downloadSources(config) {
 			if (
 				cachedSources &&
 				source.url === 'https://github.com/WordPress/WordPress.git' &&
-				(await extractRelease(
-					path.join(cachedSources, 'WordPress'),
-					source.ref,
-					source.clonePath
-				))
+				(await extractCached('WordPress', source.ref, source.clonePath))
 			) {
 				return;
 			}
@@ -296,9 +309,20 @@ async function downloadSources(config) {
 				'clone',
 				'--quiet',
 				'--depth=1',
+				// A later start of a kept environment fetches every tag.
+				...(disposable ? [] : ['--filter=blob:none']),
 				...(source.ref ? [`--branch=${source.ref}`] : []),
 				source.url,
 				source.clonePath,
+			]);
+			// Lets a later start switch to a branch.
+			await run('git', [
+				'-C',
+				source.clonePath,
+				'remote',
+				'set-branches',
+				'origin',
+				'*',
 			]);
 		})
 	);
@@ -326,8 +350,8 @@ async function prepareSources(config) {
 	if (
 		!cachedSources ||
 		config.testsEnvironment ||
-		!(await extractRelease(
-			path.join(cachedSources, 'WordPress-PHPUnit'),
+		!(await extractCached(
+			'WordPress-PHPUnit',
 			tag,
 			path.join(config.workDirectoryPath, 'WordPress-PHPUnit'),
 			'tests/phpunit'
@@ -409,8 +433,12 @@ async function start() {
 		resolvePorts: true,
 		spinner,
 	});
-	// The defaults of `wp-env start`. They are part of its checksum.
-	Object.assign(config, { debug: false, xdebug: 'off', spx: 'off' });
+	// What `wp-env start` sets without options. It is part of the checksum.
+	Object.assign(config, {
+		debug: false,
+		xdebug: undefined,
+		spx: undefined,
+	});
 	const { workDirectoryPath } = config;
 	const runtime = await getSavedRuntime(workDirectoryPath);
 	if (
@@ -433,6 +461,16 @@ async function start() {
 			...composeArgs,
 		]);
 	const existed = fs.existsSync(config.dockerComposeConfigPath);
+	// A developer can set CI for one command on an environment with data.
+	if (
+		!isolated &&
+		existed &&
+		!fs
+			.readFileSync(config.dockerComposeConfigPath, 'utf8')
+			.includes(SITE_IMAGE)
+	) {
+		disposable = false;
+	}
 	const images = await writeFiles(config);
 
 	if (changed) {
@@ -506,6 +544,10 @@ async function main() {
 			console.error(
 				`Starting again with wp-env, because the fast start failed: ${error.message}`
 			);
+			// wp-env clones into these, and Git refuses a directory with files.
+			for (const directory of extracted) {
+				fs.rmSync(directory, { recursive: true, force: true });
+			}
 		}
 	}
 	return new Promise((resolve, reject) => {

@@ -7,6 +7,7 @@
  * Using `url` here silently breaks every spec that compares absolute links.
  */
 
+const fs = require('node:fs');
 const path = require('node:path');
 const { devices } = require('@playwright/test');
 const { getPorts } = require('./scripts/env-ports.js');
@@ -47,6 +48,9 @@ function createPlaywrightConfig({
 	// `nk-check playwright --workers` gives every worker a site of its own. The
 	// config loads again in each worker, which keeps its index after a restart.
 	const sites = JSON.parse(process.env.NK_CHECK_SITES || '[]');
+	if (sites.length) {
+		fs.writeFileSync(process.env.NK_CHECK_SITES_USED, '');
+	}
 	Object.assign(
 		process.env,
 		sites[Number(process.env.TEST_PARALLEL_INDEX || 0)]

@@ -194,9 +194,9 @@ Keep the existing full CI and release commands.
 
 `--workers=<2-8>` starts that many sites and hands spec files to one worker per
 site in a single Playwright run, with one report. The global setup runs once
-for each site. The config and the specs must take the site from `WP_BASE_URL`
-and `STORAGE_STATE_PATH`, as `createPlaywrightConfig` does, and not from a fixed
-port. A machine with four cores is busy with two or three workers.
+for each site. The config must come from `createPlaywrightConfig`, which picks
+the site of each worker, and the specs must take its address from `baseURL` or
+`WP_BASE_URL`, not from a fixed port. A machine with four cores is busy with two or three workers.
 
 For local CI that already runs `check:phpcs` and `check:phpunit`, add `--php` to
 `--workers` or `--shards=2`, such as `nk-check playwright --shards=2 --php --`,

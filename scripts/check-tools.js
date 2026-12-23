@@ -324,7 +324,9 @@ async function runPlaywright(context, env, args, shard, temporary, sites) {
 		NK_CHECK_WORKDIR: workdir,
 		STORAGE_STATE_PATH: path.join(auth, 'admin.json'),
 	};
+	const used = path.join(auth, 'sites-used');
 	if (sites) {
+		playwrightEnv.NK_CHECK_SITES_USED = used;
 		playwrightEnv.NK_CHECK_SITES = JSON.stringify(
 			sites.map((site, index) => ({
 				...Object.fromEntries(
@@ -350,6 +352,11 @@ async function runPlaywright(context, env, args, shard, temporary, sites) {
 			{ cwd: workdir, env: playwrightEnv, signal }
 		)
 	);
+	if (sites && !fs.existsSync(used)) {
+		throw new Error(
+			'Several workers need a config made with createPlaywrightConfig. This run used one site for all of them.'
+		);
+	}
 	if (status) {
 		throw Object.assign(
 			new Error(`Playwright exited with status ${status}.`),

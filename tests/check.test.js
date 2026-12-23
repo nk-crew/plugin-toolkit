@@ -814,7 +814,8 @@ test('Playwright workers share one run and own a site each', async (t) => {
 		`
 		const env = process.env;
 		require('node:fs').appendFileSync(env.FIXTURE_LOG, JSON.stringify(['browser', process.argv.slice(2), JSON.parse(env.NK_CHECK_SITES)]) + '\\n');
-		process.exit(23);
+		if (!env.OWN_CONFIG) require('node:fs').writeFileSync(env.NK_CHECK_SITES_USED, '');
+		process.exit(env.OWN_CONFIG ? 0 : 23);
 	`
 	);
 	const args = ['playwright', '--workers=3', '--php', '--', '--retries=2'];
@@ -847,6 +848,12 @@ test('Playwright workers share one run and own a site each', async (t) => {
 		assert.equal(new Set(sites.map((site) => site[name])).size, 3, name);
 	}
 	assert.equal(events.filter(([event]) => event === 'down').length, 3);
+
+	const shared = await f.start(['playwright', '--workers=2'], {
+		OWN_CONFIG: '1',
+	}).closed;
+	assert.equal(shared.status, 1, shared.output);
+	assert.match(shared.output, /need a config made with createPlaywright/);
 	assert.deepEqual(fs.readdirSync(f.tmp), []);
 });
 
@@ -861,6 +868,7 @@ test('a global setup runs for the site of every worker', async (t) => {
 		exports.default = async ({ projects: [{ use }] }) => {
 			await null;
 			console.log(JSON.stringify([url, process.env.WP_BASE_URL, use.baseURL, use.storageState, use.locale]));
+			return () => console.log(JSON.stringify(['teardown', process.env.WP_BASE_URL]));
 		};
 	`
 	);
@@ -872,7 +880,7 @@ test('a global setup runs for the site of every worker', async (t) => {
 		node,
 		[
 			'-e',
-			`require(${JSON.stringify(path.join(scripts, 'global-setup.js'))})({ projects: [{ use: { locale: 'en-US' } }] });`,
+			`require(${JSON.stringify(path.join(scripts, 'global-setup.js'))})({ projects: [{ use: { locale: 'en-US' } }] }).then((teardown) => teardown());`,
 		],
 		{
 			encoding: 'utf8',
@@ -884,16 +892,16 @@ test('a global setup runs for the site of every worker', async (t) => {
 		}
 	);
 	assert.equal(result.status, 0, result.stderr);
-	assert.deepEqual(
-		result.stdout.trim().split('\n').map(JSON.parse),
-		sites.map(({ WP_BASE_URL: url, STORAGE_STATE_PATH: state }) => [
+	assert.deepEqual(result.stdout.trim().split('\n').map(JSON.parse), [
+		...sites.map(({ WP_BASE_URL: url, STORAGE_STATE_PATH: state }) => [
 			url,
 			url,
 			url,
 			state,
 			'en-US',
-		])
-	);
+		]),
+		...sites.map(({ WP_BASE_URL: url }) => ['teardown', url]),
+	]);
 });
 
 test('a foreign listener on the second slot fails a pair instead of waiting forever', {

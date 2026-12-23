@@ -552,6 +552,7 @@ check('each Playwright worker uses its own site', () => {
 	}));
 	try {
 		process.env.NK_CHECK_SITES = JSON.stringify(sites);
+		process.env.NK_CHECK_SITES_USED = require('node:os').devNull;
 		const main = buildPlaywrightConfig(false);
 		assert.match(main.globalSetup, /scripts.global-setup\.js$/);
 		assert.equal(process.env.NK_CHECK_GLOBAL_SETUP, '/global-setup.js');
@@ -561,6 +562,7 @@ check('each Playwright worker uses its own site', () => {
 		assert.equal(use.storageState, '/b.json');
 	} finally {
 		delete process.env.NK_CHECK_GLOBAL_SETUP;
+		delete process.env.NK_CHECK_SITES_USED;
 		for (const [name, value] of Object.entries({
 			NK_CHECK_SITES,
 			TEST_PARALLEL_INDEX,

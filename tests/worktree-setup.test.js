@@ -53,7 +53,7 @@ test('an npm checkout still installs with npm ci', (t) => {
 	assert.match(output, /Run "npm run env:start"/);
 });
 
-test('a worktree takes submodules from the main checkout, not the network', (t) => {
+test('a worktree copies submodule objects from the main checkout', (t) => {
 	const dir = temporary(t);
 	const git = (cwd, ...args) => {
 		const result = spawnSync(
