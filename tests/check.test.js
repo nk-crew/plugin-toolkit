@@ -6,12 +6,16 @@ const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { test } = require('node:test');
+const { suite, test: run } = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
 const { acquire } = require('../scripts/check-process.js');
 
 const scripts = path.join(__dirname, '../scripts');
 const node = process.execPath;
+
+// The tests mostly wait for processes, and each has a fixture of its own.
+const tests = [];
+const test = (...args) => tests.push(args);
 
 async function fixture(t) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'toolkit-check-test-'));
@@ -341,7 +345,7 @@ function wordpress(f) {
 		const fs = require('node:fs');
 		const path = require('node:path');
 		const { spawn, spawnSync } = require('node:child_process');
-const { createHash } = require('node:crypto');
+		const { createHash } = require('node:crypto');
 		const env = process.env;
 		const log = (event) => fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(event) + '\\n');
 		const args = process.argv.slice(2);
@@ -353,11 +357,14 @@ const { createHash } = require('node:crypto');
 		const compose = path.join(env.WP_ENV_HOME, createHash('md5').update(env.NK_CHECK_WP_CONFIG).digest('hex'), 'docker-compose.yml');
 		fs.mkdirSync(path.dirname(compose), { recursive: true });
 		fs.writeFileSync(compose, '');
-		const cache = Object.values(fs.readdirSync(env.WP_ENV_HOME)).some(
-			(name) => fs.existsSync(path.join(env.WP_ENV_HOME, name, 'WordPress/.git'))
-		);
+		const cache = Boolean(env.NK_CHECK_SOURCES && fs.existsSync(path.join(env.NK_CHECK_SOURCES, 'WordPress')));
+		if (env.CLONE_CORE) {
+			const repository = path.join(path.dirname(compose), 'WordPress');
+			spawnSync('git', ['init', repository]);
+			spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/WordPress/WordPress.git'], { cwd: repository });
+		}
 		log(['start', env.COMPOSE_PROJECT_NAME, env.WP_ENV_PORT, config, {
-			owner: process.ppid, cache, gitDir: env.GIT_DIR,
+			owner: Number(env.NK_CHECK_OWNER), cache, gitDir: env.GIT_DIR,
 			wpConfig: config.core && fs.existsSync(path.join(config.core, 'wp-config.php')),
 			wpIncludes: config.core && fs.existsSync(path.join(config.core, 'wp-includes/index.php')),
 		}]);
@@ -384,13 +391,8 @@ const { createHash } = require('node:crypto');
 			if (process.argv.includes('list')) console.log('["main-plugin"]');
 			process.exit(process.argv.includes('vendor/bin/phpunit') ? 17 : 0);
 		}
-		if (process.argv.includes('stop')) {
-			fs.writeFileSync(path.join(env.WP_ENV_HOME, 'stop'), JSON.stringify(process.argv.slice(5)));
-			process.exit(env.FAIL_STARTUP ? 1 : 0);
-		}
 		if (fs.existsSync(pidFile)) process.kill(Number(fs.readFileSync(pidFile)), 'SIGTERM');
-		const stop = JSON.parse(fs.readFileSync(path.join(env.WP_ENV_HOME, 'stop'), 'utf8'));
-		fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(['down', env.COMPOSE_PROJECT_NAME, process.argv.slice(2), stop, env.NK_CHECK_SLOT]) + '\\n');
+		fs.appendFileSync(env.FIXTURE_LOG, JSON.stringify(['down', env.COMPOSE_PROJECT_NAME, process.argv.slice(2), env.NK_CHECK_SLOT]) + '\\n');
 	`
 	);
 	fs.symlinkSync(
@@ -547,9 +549,7 @@ test('nested checks reuse one test site and keep the external site untouched', a
 		'check',
 	]);
 	assert.equal(down[1], start[1]);
-	assert.deepEqual(down[3], ['stop', '--timeout', '0', 'cli']);
 	assert.ok(down[2].includes('--volumes'));
-	assert.ok(!down[2].includes('--timeout'));
 	assert.equal(
 		fs.readFileSync(path.join(f.root, 'manual-site'), 'utf8'),
 		'external'
@@ -602,7 +602,7 @@ test('a killed worker leaves its parent enough information to clean the site', a
 		['start', 'enter', 'down']
 	);
 	assert.equal(f.events().at(-1)[1], site[1]);
-	assert.ok(['0', '1'].includes(f.events().at(-1)[4]));
+	assert.ok(['0', '1'].includes(f.events().at(-1)[3]));
 	assert.deepEqual(fs.readdirSync(f.tmp), []);
 });
 
@@ -631,50 +631,33 @@ test('cleanup continues when one Compose project fails to stop', async (t) => {
 	assert.deepEqual(fs.readdirSync(f.tmp), ['site-failed']);
 });
 
-function cachedCore(f) {
-	const cache = path.join(
-		f.root,
-		'node_modules/.cache/nk-plugin-toolkit/12.2.0'
-	);
-	fs.mkdirSync(cache, { recursive: true });
-	for (const args of [
-		['init'],
-		[
-			'-c',
-			'user.email=test@example.org',
-			'-c',
-			'user.name=Test',
-			'commit',
-			'--allow-empty',
-			'-m',
-			'core',
-		],
-		[
-			'remote',
-			'add',
-			'origin',
-			'https://github.com/WordPress/WordPress.git',
-		],
-	]) {
-		const result = spawnSync('git', args, { cwd: cache });
-		assert.equal(result.status, 0, result.stderr.toString());
-	}
-	fs.renameSync(path.join(cache, '.git'), path.join(cache, 'WordPress'));
-	return cache;
-}
-
-test('a checkout can seed WordPress after npm replaces node_modules', async (t) => {
+test('a checkout keeps the WordPress source where npm does not delete it', async (t) => {
 	const f = await fixture(t);
 	wordpress(f);
 	assert.equal(spawnSync('git', ['init'], { cwd: f.root }).status, 0);
-	const cache = cachedCore(f);
-	const first = await f.start(['test', '--', node, '-e', '']).closed;
+	const first = await f.start(['test', '--', node, '-e', ''], {
+		CLONE_CORE: '1',
+	}).closed;
 	assert.equal(first.status, 0, first.output);
-	fs.rmSync(cache, { recursive: true });
+	assert.equal(f.events()[0][4].cache, false);
+	assert.equal(
+		fs.existsSync(path.join(f.root, 'node_modules/.cache')),
+		false
+	);
 	const second = await f.start(['test', '--', node, '-e', '']).closed;
 	assert.equal(second.status, 0, second.output);
 	assert.equal(f.events().at(-2)[4].cache, true);
 });
+
+function cachedCore(f) {
+	fs.mkdirSync(
+		path.join(
+			f.root,
+			'node_modules/.cache/nk-plugin-toolkit/12.2.0/WordPress'
+		),
+		{ recursive: true }
+	);
+}
 
 test('plugin archives do not disable the core cache or collide with it', async (t) => {
 	const f = await fixture(t);
@@ -703,11 +686,7 @@ test('plugin archives do not disable the core cache or collide with it', async (
 test('a custom core uses its own source and drops inherited site and Git settings', async (t) => {
 	const f = await fixture(t);
 	wordpress(f);
-	const cache = path.join(
-		f.root,
-		'node_modules/.cache/nk-plugin-toolkit/12.2.0/WordPress'
-	);
-	fs.mkdirSync(cache, { recursive: true });
+	cachedCore(f);
 	const fork = await f.start(['test', '--', node, '-e', ''], {
 		WP_ENV_CORE: 'OtherOrg/WordPress#main',
 		GIT_DIR: path.join(f.root, 'invalid-caller-repository'),
@@ -821,6 +800,114 @@ test('paired PHP checks restore a clean site before either browser starts', {
 	for (const action of ['start', 'down'])
 		assert.equal(events.filter(([event]) => event === action).length, 2);
 	assert.deepEqual(fs.readdirSync(f.tmp), []);
+});
+
+test('Playwright workers share one run and own a site each', async (t) => {
+	const f = await fixture(t);
+	wordpress(f);
+	f.binary(
+		'npm',
+		`process.exit(process.env.FAIL_PHP && process.argv[3] === 'check:phpunit' ? 17 : 0);`
+	);
+	f.binary(
+		'playwright',
+		`
+		const env = process.env;
+		require('node:fs').appendFileSync(env.FIXTURE_LOG, JSON.stringify(['browser', process.argv.slice(2), JSON.parse(env.NK_CHECK_SITES)]) + '\\n');
+		if (!env.OWN_CONFIG) require('node:fs').writeFileSync(env.NK_CHECK_SITES_USED, '');
+		process.exit(Number(env.OWN_CONFIG || 23));
+	`
+	);
+	const args = ['playwright', '--workers=3', '--php', '--', '--retries=2'];
+	const failed = await f.start(args, { FAIL_PHP: '1' }).closed;
+	assert.equal(failed.status, 17, failed.output);
+	assert.equal(
+		f.events().some(([event]) => event === 'browser'),
+		false
+	);
+	assert.equal(f.events().filter(([event]) => event === 'down').length, 3);
+
+	const offset = f.events().length;
+	const result = await f.start(args).closed;
+	assert.equal(result.status, 23, result.output);
+	const events = f.events().slice(offset);
+	const starts = events.filter(([event]) => event === 'start');
+	const browsers = events.filter(([event]) => event === 'browser');
+	assert.equal(browsers.length, 1);
+	const [[, flags, sites]] = browsers;
+	assert.ok(flags.includes('--workers=3') && flags.includes('--retries=2'));
+	assert.deepEqual(
+		sites
+			.map((site) => [site.COMPOSE_PROJECT_NAME, site.WP_BASE_URL])
+			.sort(),
+		starts
+			.map(([, project, port]) => [project, `http://localhost:${port}`])
+			.sort()
+	);
+	for (const name of Object.keys(sites[0])) {
+		assert.equal(new Set(sites.map((site) => site[name])).size, 3, name);
+	}
+	assert.equal(events.filter(([event]) => event === 'down').length, 3);
+
+	// The second status is a config that throws before it is made.
+	for (const [own, status] of [
+		['0', 1],
+		['24', 24],
+	]) {
+		const shared = await f.start(['playwright', '--workers=2'], {
+			OWN_CONFIG: own,
+		}).closed;
+		assert.equal(shared.status, status, shared.output);
+		assert.match(shared.output, /did not call createPlaywrightConfig/);
+	}
+	assert.deepEqual(fs.readdirSync(f.tmp), []);
+});
+
+test('a global setup runs for the site of every worker', async (t) => {
+	const f = await fixture(t);
+	// Like `@wordpress/e2e-test-utils-playwright`, which reads it once.
+	f.write('utils.js', 'exports.url = process.env.WP_BASE_URL;');
+	f.write(
+		'setup.js',
+		`
+		const { url } = require('./utils.js');
+		exports.default = async ({ projects: [{ use }] }) => {
+			await null;
+			console.log(JSON.stringify([url, process.env.WP_BASE_URL, use.baseURL, use.storageState, use.locale]));
+			return () => console.log(JSON.stringify(['teardown', process.env.WP_BASE_URL]));
+		};
+	`
+	);
+	const sites = [1, 2, 3].map((id) => ({
+		WP_BASE_URL: `http://localhost:${id}`,
+		STORAGE_STATE_PATH: `/auth/${id}.json`,
+	}));
+	const result = spawnSync(
+		node,
+		[
+			'-e',
+			`require(${JSON.stringify(path.join(scripts, 'global-setup.js'))})({ projects: [{ use: { locale: 'en-US' } }] }).then((teardown) => teardown());`,
+		],
+		{
+			encoding: 'utf8',
+			env: {
+				...process.env,
+				NK_CHECK_SITES: JSON.stringify(sites),
+				NK_CHECK_GLOBAL_SETUP: path.join(f.root, 'setup.js'),
+			},
+		}
+	);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(result.stdout.trim().split('\n').map(JSON.parse), [
+		...sites.map(({ WP_BASE_URL: url, STORAGE_STATE_PATH: state }) => [
+			url,
+			url,
+			url,
+			state,
+			'en-US',
+		]),
+		...sites.map(({ WP_BASE_URL: url }) => ['teardown', url]),
+	]);
 });
 
 test('a foreign listener on the second slot fails a pair instead of waiting forever', {
@@ -939,4 +1026,10 @@ test('parallel Playwright shards own different ports, reports, auth and results'
 		starts.map((entry) => entry[1]).sort()
 	);
 	assert.deepEqual(fs.readdirSync(f.tmp), []);
+});
+
+suite('nk-check', { concurrency: 4 }, () => {
+	for (const args of tests) {
+		run(...args);
+	}
 });

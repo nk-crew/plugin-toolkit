@@ -14,6 +14,18 @@ const {
 	siteConfig,
 } = require('./check-site.js');
 
+// What tells one site of a Playwright run from another.
+const SITE_VARIABLES = [
+	'COMPOSE_PROJECT_NAME',
+	'NK_CHECK_COMPOSE',
+	'NK_CHECK_WP_CONFIG',
+	'PLAYWRIGHT_TEST_BASE_URL',
+	'WP_BASE_URL',
+	'WP_ENV_HOME',
+	'WP_ENV_PORT',
+	'WP_ENV_TESTS_PORT',
+];
+
 function pluginDirectory(toolkit) {
 	const slug = toolkit.plugins?.[0];
 	if (!slug || !/^[\w-]+$/.test(slug)) {
@@ -254,7 +266,11 @@ async function runPlayground({ root, toolkit, signal, env }, args) {
 	}
 }
 
-async function runPlaywright(context, env, args, shard, temporary) {
+/**
+ * @param {Object[]} [sites] The environment of each worker's site, when the
+ *                           run has several workers.
+ */
+async function runPlaywright(context, env, args, shard, temporary, sites) {
 	const { root, signal } = context;
 	const bin = localBin(root, 'playwright');
 	const config = path.resolve(
@@ -308,6 +324,18 @@ async function runPlaywright(context, env, args, shard, temporary) {
 		NK_CHECK_WORKDIR: workdir,
 		STORAGE_STATE_PATH: path.join(auth, 'admin.json'),
 	};
+	const used = path.join(auth, 'sites-used');
+	if (sites) {
+		playwrightEnv.NK_CHECK_SITES_USED = used;
+		playwrightEnv.NK_CHECK_SITES = JSON.stringify(
+			sites.map((site, index) => ({
+				...Object.fromEntries(
+					SITE_VARIABLES.map((name) => [name, site[name]])
+				),
+				STORAGE_STATE_PATH: path.join(auth, `admin-${index}.json`),
+			}))
+		);
+	}
 	const { status } = await withNetworkPhase(env, 'browser', signal, () =>
 		command(
 			bin,
@@ -315,7 +343,7 @@ async function runPlaywright(context, env, args, shard, temporary) {
 				'test',
 				'--config',
 				config,
-				'--workers=1',
+				`--workers=${args.workers}`,
 				...args.forward,
 				...shard,
 				'--output',
@@ -324,10 +352,16 @@ async function runPlaywright(context, env, args, shard, temporary) {
 			{ cwd: workdir, env: playwrightEnv, signal }
 		)
 	);
-	if (status) {
+	// A config that throws before the call leaves no mark either, so a failed
+	// run keeps its own status and only gets the hint.
+	const hint =
+		sites && !fs.existsSync(used)
+			? ' The config did not call createPlaywrightConfig, which several workers need to get a site each.'
+			: '';
+	if (status || hint) {
 		throw Object.assign(
-			new Error(`Playwright exited with status ${status}.`),
-			{ status }
+			new Error(`Playwright exited with status ${status}.${hint}`),
+			{ status: status || 1 }
 		);
 	}
 }

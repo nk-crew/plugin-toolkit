@@ -4,13 +4,12 @@ const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const {
-	command,
 	localSlot,
 	requireSuccess,
 	reserveSitePort,
 	withNetworkPhase,
 } = require('./check-process.js');
-const { cacheRepositories, seedRepositories } = require('./check-sources.js');
+const { cacheRepositories } = require('./check-sources.js');
 const { warmSite, prepareSite, prepareDatabase } = require('./check-warm.js');
 
 function readJson(file, fallback) {
@@ -177,7 +176,7 @@ function isolatedConfig(root, folder, input) {
 // For our own commands the site is already running and the cwd is known.
 function siteCommand(env, wpEnv, container, directory = '') {
 	const compose = env.NK_CHECK_COMPOSE;
-	if (env.NK_CHECK_WP_CONFIG && compose && fs.existsSync(compose)) {
+	if (compose && fs.existsSync(compose)) {
 		return [
 			'docker',
 			'compose',
@@ -347,18 +346,13 @@ async function startSite(
 			delete siteEnv[variable];
 		}
 		fs.writeFileSync(configPath, JSON.stringify(config));
-		const npmCache = path.join(
-			root,
-			'node_modules/.cache/nk-plugin-toolkit',
-			version
-		);
 		// Keep Git objects checkout-local, but out of npm ci's deletion path.
 		const gitDir = path.join(root, '.git');
 		const cache = fs
 			.lstatSync(gitDir, { throwIfNoEntry: false })
 			?.isDirectory()
 			? path.join(gitDir, 'nk-plugin-toolkit', version)
-			: npmCache;
+			: path.join(root, 'node_modules/.cache/nk-plugin-toolkit', version);
 		// wp-env honors its legacy hashed work directory when it already exists.
 		const digest = crypto
 			.createHash('md5')
@@ -400,12 +394,7 @@ async function startSite(
 					/^WordPress\/WordPress(?:#.+)?$/.test(selectedCore)) &&
 				sources.every((source) => canSeedAlongside(source, root));
 			if (reuseSources) {
-				await seedRepositories(
-					fs.existsSync(cache) ? cache : npmCache,
-					workdir,
-					signal,
-					siteEnv
-				);
+				siteEnv.NK_CHECK_SOURCES = cache;
 			}
 			const start = performance.now();
 			const elapsed = () =>
@@ -421,9 +410,9 @@ async function startSite(
 			try {
 				await withNetworkPhase(env, 'docker', signal, () =>
 					requireSuccess(
-						wpEnv,
+						process.execPath,
 						[
-							'start',
+							path.join(__dirname, 'start-site.js'),
 							'--config',
 							configPath,
 							...(warm ? ['--no-scripts'] : []),
@@ -552,13 +541,6 @@ async function cleanupSite(folder, root, env) {
 					try {
 						const args = ['compose', '-f', compose];
 						const options = { cwd: root, env: siteEnv };
-						// wp-env keeps cli alive with a sleep loop that ignores SIGTERM.
-						// Always run down, with the normal grace period for Apache and MariaDB.
-						await command(
-							'docker',
-							[...args, 'stop', '--timeout', '0', 'cli'],
-							options
-						).catch((error) => console.error(error.message));
 						await requireSuccess(
 							'docker',
 							[
@@ -568,6 +550,9 @@ async function cleanupSite(folder, root, env) {
 								'--remove-orphans',
 								'--rmi',
 								'local',
+								// The data goes with the containers.
+								'--timeout',
+								'0',
 							],
 							options
 						);

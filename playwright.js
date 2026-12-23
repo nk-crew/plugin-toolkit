@@ -7,6 +7,7 @@
  * Using `url` here silently breaks every spec that compares absolute links.
  */
 
+const fs = require('node:fs');
 const path = require('node:path');
 const { devices } = require('@playwright/test');
 const { getPorts } = require('./scripts/env-ports.js');
@@ -44,6 +45,16 @@ function createPlaywrightConfig({
 	overrides = {},
 }) {
 	const isolated = Boolean(process.env.NK_CHECK_WP_CONFIG);
+	// `nk-check playwright --workers` gives every worker a site of its own. The
+	// config loads again in each worker, which keeps its index after a restart.
+	const sites = JSON.parse(process.env.NK_CHECK_SITES || '[]');
+	if (sites.length) {
+		fs.writeFileSync(process.env.NK_CHECK_SITES_USED, '');
+	}
+	Object.assign(
+		process.env,
+		sites[Number(process.env.TEST_PARALLEL_INDEX || 0)]
+	);
 	const { testsPort } = getPorts({ claim: !isolated });
 	const baseURL = process.env.WP_BASE_URL || `http://localhost:${testsPort}`;
 
@@ -139,6 +150,10 @@ function createPlaywrightConfig({
 		...overrides,
 		...(isolated && { webServer: undefined }),
 	};
+	if (sites.length && config.globalSetup) {
+		process.env.NK_CHECK_GLOBAL_SETUP = config.globalSetup;
+		config.globalSetup = require.resolve('./scripts/global-setup.js');
+	}
 	const artifacts = process.env.NK_CHECK_ARTIFACTS;
 	if (artifacts && Array.isArray(config.reporter)) {
 		config.reporter = config.reporter.map((entry, index) => {

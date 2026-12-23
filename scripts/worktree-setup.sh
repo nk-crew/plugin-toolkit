@@ -40,6 +40,19 @@ step() {
 
 if [ -f .gitmodules ]; then
 	step 'Initialising submodules'
+	# The main checkout already has the objects. Copy them, and leave whatever
+	# it cannot provide to the update below.
+	modules="$(cd "$(git rev-parse --git-common-dir)" && pwd)/modules"
+	{ git config -f .gitmodules --name-only --get-regexp '^submodule\..*\.path$' || true; } |
+		while read -r key; do
+			name="${key#submodule.}"
+			name="${name%.path}"
+			if [ -d "$modules/$name" ]; then
+				path="$(git config -f .gitmodules "$key")"
+				git submodule --quiet update --init --dissociate \
+					--reference "$modules/$name" -- "$path" </dev/null 2>/dev/null || true
+			fi
+		done
 	git submodule update --init --recursive
 fi
 

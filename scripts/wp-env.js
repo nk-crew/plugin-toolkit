@@ -8,6 +8,7 @@
 
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+const path = require('node:path');
 const { findProjectRoot, getPorts } = require('./env-ports.js');
 
 let args = process.argv.slice(2);
@@ -63,6 +64,15 @@ if (config) {
 		args.unshift('--config', config);
 	}
 	cwd = root;
+}
+
+// A plain start is ours; options such as --xdebug need wp-env's own.
+if (args.length === 1 && args[0] === 'start') {
+	const local = path.join(findProjectRoot(), 'node_modules/@wordpress/env');
+	if (fs.existsSync(local)) {
+		bin = process.execPath;
+		args = [path.join(__dirname, 'start-site.js')];
+	}
 }
 
 const { port, testsPort } = getPorts({ claim: process.argv[2] === 'start' });
