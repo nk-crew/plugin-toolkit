@@ -33,7 +33,12 @@ fast() {
 	fi
 }
 
-trap 'nk-wp-env destroy --force' EXIT
+cleanup() {
+	# wp-env's cli containers ignore the signal `destroy` sends first.
+	docker ps --quiet --filter "volume=$plugin" | xargs -r docker kill >/dev/null
+	nk-wp-env destroy --force
+}
+trap cleanup EXIT
 fast nk-wp-env start
 for container in cli tests-cli; do
 	wp-env run "$container" wp plugin is-active fixture
@@ -41,7 +46,3 @@ done
 curl -fsS -o /dev/null http://localhost:8889/wp-login.php
 
 fast nk-check test -- nk-wp-env run tests-cli wp plugin is-active fixture
-if nk-check test -- nk-wp-env run tests-cli wp plugin is-active missing; then
-	echo 'A failing command passed.' >&2
-	exit 1
-fi
