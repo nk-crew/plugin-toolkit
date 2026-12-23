@@ -292,7 +292,9 @@ async function downloadSources(config) {
 			}
 		}
 	}
-	await Promise.all(
+	// Waits for every download, because wp-env cannot start again over a
+	// directory that is still being written.
+	const downloads = await Promise.allSettled(
 		[...sources.values()].map(async (source) => {
 			if (source.type !== 'git' || fs.existsSync(source.clonePath)) {
 				await downloadSource(source, { onProgress() {}, spinner });
@@ -326,6 +328,10 @@ async function downloadSources(config) {
 			]);
 		})
 	);
+	const failure = downloads.find(({ status }) => status === 'rejected');
+	if (failure) {
+		throw failure.reason;
+	}
 }
 
 function environments({ env, testsEnvironment }) {

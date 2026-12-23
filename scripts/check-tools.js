@@ -352,15 +352,16 @@ async function runPlaywright(context, env, args, shard, temporary, sites) {
 			{ cwd: workdir, env: playwrightEnv, signal }
 		)
 	);
-	if (sites && !fs.existsSync(used)) {
-		throw new Error(
-			'Several workers need a config made with createPlaywrightConfig. This run used one site for all of them.'
-		);
-	}
-	if (status) {
+	// A config that throws before the call leaves no mark either, so a failed
+	// run keeps its own status and only gets the hint.
+	const hint =
+		sites && !fs.existsSync(used)
+			? ' The config did not call createPlaywrightConfig, which several workers need to get a site each.'
+			: '';
+	if (status || hint) {
 		throw Object.assign(
-			new Error(`Playwright exited with status ${status}.`),
-			{ status }
+			new Error(`Playwright exited with status ${status}.${hint}`),
+			{ status: status || 1 }
 		);
 	}
 }

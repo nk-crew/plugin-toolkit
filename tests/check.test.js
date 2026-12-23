@@ -815,7 +815,7 @@ test('Playwright workers share one run and own a site each', async (t) => {
 		const env = process.env;
 		require('node:fs').appendFileSync(env.FIXTURE_LOG, JSON.stringify(['browser', process.argv.slice(2), JSON.parse(env.NK_CHECK_SITES)]) + '\\n');
 		if (!env.OWN_CONFIG) require('node:fs').writeFileSync(env.NK_CHECK_SITES_USED, '');
-		process.exit(env.OWN_CONFIG ? 0 : 23);
+		process.exit(Number(env.OWN_CONFIG || 23));
 	`
 	);
 	const args = ['playwright', '--workers=3', '--php', '--', '--retries=2'];
@@ -849,11 +849,17 @@ test('Playwright workers share one run and own a site each', async (t) => {
 	}
 	assert.equal(events.filter(([event]) => event === 'down').length, 3);
 
-	const shared = await f.start(['playwright', '--workers=2'], {
-		OWN_CONFIG: '1',
-	}).closed;
-	assert.equal(shared.status, 1, shared.output);
-	assert.match(shared.output, /need a config made with createPlaywright/);
+	// The second status is a config that throws before it is made.
+	for (const [own, status] of [
+		['0', 1],
+		['24', 24],
+	]) {
+		const shared = await f.start(['playwright', '--workers=2'], {
+			OWN_CONFIG: own,
+		}).closed;
+		assert.equal(shared.status, status, shared.output);
+		assert.match(shared.output, /did not call createPlaywrightConfig/);
+	}
 	assert.deepEqual(fs.readdirSync(f.tmp), []);
 });
 
