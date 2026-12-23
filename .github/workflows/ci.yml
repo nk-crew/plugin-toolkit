@@ -19,7 +19,7 @@ jobs:
   # merge rather than after the tag. Until now nothing checked a pull request,
   # so a change could only fail once it was already on its way to npm.
   verify:
-    runs-on: blacksmith-2vcpu-ubuntu-2604
+    runs-on: ubuntu-latest
     timeout-minutes: 10
 
     steps:
