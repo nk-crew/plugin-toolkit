@@ -22,19 +22,27 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
+const { setTimeout: delay } = require('node:timers/promises');
 const { findProjectRoot } = require('./env-ports.js');
-const { siteCommand } = require('./check-site.js');
+const { siteCommand, siteConfig } = require('./check-site.js');
 
 const isolatedConfig = process.env.NK_CHECK_WP_CONFIG;
-const CONTAINERS = isolatedConfig ? ['cli'] : ['cli', 'tests-cli'];
 
 // A freshly created environment can still be finishing its database setup when
 // this runs, so give it a few tries before calling it a failure.
 const ATTEMPTS = 5;
 const RETRY_DELAY_MS = 3000;
 
+// WordPress asks api.wordpress.org for updates in the first command after an
+// install, three requests one after another. A test site has no use for them.
+const SKIP_UPDATE_CHECKS = `--exec=WP_CLI::add_wp_hook( 'pre_http_request', fn( $response, $args, $url ) => str_starts_with( $url, 'https://api.wordpress.org/' ) ? [ 'headers' => [], 'body' => '', 'response' => [ 'code' => 503, 'message' => '' ], 'cookies' => [], 'filename' => null ] : $response, 10, 3 );`;
+
 const projectRoot = findProjectRoot();
+const CONTAINERS =
+	isolatedConfig || siteConfig(projectRoot).testsEnvironment === false
+		? ['cli']
+		: ['cli', 'tests-cli'];
 
 /**
  * Reads the ordered plugin list from the consuming package.
@@ -80,27 +88,41 @@ const wpEnvBin = fs.existsSync(localBin) ? localBin : 'wp-env';
  *
  * @param {string}   container The wp-env container to run in.
  * @param {string[]} args      The wp-cli arguments.
- * @return {{ status: number, output: string }} The result.
+ * @return {Promise<{ status: number, output: string }>} The result.
  */
 function wpCli(container, args) {
 	const [bin, ...prefix] = siteCommand(process.env, wpEnvBin, container);
-	const result = spawnSync(bin, [...prefix, 'wp', ...args], {
-		cwd: projectRoot,
-		encoding: 'utf-8',
-		shell: process.platform === 'win32',
+	const wp = [
+		'wp',
+		...(isolatedConfig || process.env.CI ? [SKIP_UPDATE_CHECKS] : []),
+	];
+	return new Promise((resolve, reject) => {
+		const child = spawn(bin, [...prefix, ...wp, ...args], {
+			cwd: projectRoot,
+			shell: process.platform === 'win32',
+			stdio: ['ignore', 'pipe', 'pipe'],
+		});
+		let stdout = '';
+		let stderr = '';
+		child.stdout.on('data', (data) => {
+			stdout += data;
+		});
+		child.stderr.on('data', (data) => {
+			stderr += data;
+		});
+		child.once('error', reject);
+		child.once('close', (status) => {
+			resolve({
+				status,
+				// wp-env writes its own progress lines to stderr and the
+				// command's output to stdout, so keep both: the caller decides
+				// which it needs.
+				stdout,
+				stderr,
+				output: `${stderr || stdout}`.trim(),
+			});
+		});
 	});
-
-	const stdout = result.stdout || '';
-	const stderr = result.stderr || '';
-
-	return {
-		status: result.status,
-		// wp-env writes its own progress lines to stderr and the command's
-		// output to stdout, so keep both: the caller decides which it needs.
-		stdout,
-		stderr,
-		output: `${stderr || stdout}`.trim(),
-	};
 }
 
 /**
@@ -110,10 +132,10 @@ function wpCli(container, args) {
  * array is picked out of the surrounding noise rather than parsed whole.
  *
  * @param {string} container The wp-env container to inspect.
- * @return {string[]|null} The inactive plugins, or null if the list is unreadable.
+ * @return {Promise<string[]|null>} The inactive plugins, or null if the list is unreadable.
  */
-function findInactive(container) {
-	const listed = wpCli(container, [
+async function findInactive(container) {
+	const listed = await wpCli(container, [
 		'plugin',
 		'list',
 		...(process.env.NK_CHECK_COMPOSE ? ['--skip-update-check'] : []),
@@ -142,16 +164,6 @@ function findInactive(container) {
 }
 
 /**
- * Blocks for a moment between attempts.
- */
-function pause() {
-	spawnSync(process.execPath, [
-		'-e',
-		`setTimeout(() => {}, ${RETRY_DELAY_MS})`,
-	]);
-}
-
-/**
  * Activates the configured plugins in a container, in order.
  *
  * Retries cover a database that is still coming up, but a plain retry is not
@@ -165,24 +177,28 @@ function pause() {
  * again, which puts the site back to a state activation can succeed from.
  *
  * @param {string} container The wp-env container to run in.
- * @return {{ ok: boolean, output: string }} The outcome of the last attempt.
+ * @return {Promise<{ ok: boolean, output: string }>} The outcome of the last attempt.
  */
-function activateIn(container) {
+async function activateIn(container) {
 	let output = '';
 
 	for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
 		if (attempt > 1) {
 			// Best effort: the site may simply not be up yet.
-			wpCli(container, ['plugin', 'deactivate', ...plugins]);
+			await wpCli(container, ['plugin', 'deactivate', ...plugins]);
 		}
 
 		// After a switch of the WordPress core version, wp-admin redirects to
 		// upgrade.php until the database is upgraded, and REST calls from the
 		// E2E setup (activateTheme) fail. A no-op when the database is current.
-		const upgraded = wpCli(container, ['core', 'update-db', '--quiet']);
+		const upgraded = await wpCli(container, [
+			'core',
+			'update-db',
+			'--quiet',
+		]);
 		const activated =
 			upgraded.status === 0
-				? wpCli(container, ['plugin', 'activate', ...plugins])
+				? await wpCli(container, ['plugin', 'activate', ...plugins])
 				: null;
 
 		if (!activated) {
@@ -190,7 +206,7 @@ function activateIn(container) {
 		} else if (activated.status === 0) {
 			// `wp plugin activate` can report success for the set while an
 			// individual plugin stayed inactive, so confirm rather than trust.
-			const missing = findInactive(container);
+			const missing = await findInactive(container);
 
 			if (missing === null) {
 				output = 'could not read the list of active plugins';
@@ -204,29 +220,30 @@ function activateIn(container) {
 		}
 
 		if (attempt < ATTEMPTS) {
-			pause();
+			await delay(RETRY_DELAY_MS);
 		}
 	}
 
 	return { ok: false, output };
 }
 
-let failed = false;
+// Each environment has its own database, so neither waits for the other.
+Promise.all(
+	CONTAINERS.map(async (container) => {
+		const { ok, output } = await activateIn(container);
 
-for (const container of CONTAINERS) {
-	const { ok, output } = activateIn(container);
+		if (!ok) {
+			console.error(
+				`Could not activate plugins in the "${container}" container.\n${output}`
+			);
+		}
 
-	if (!ok) {
-		failed = true;
-
-		console.error(
-			`Could not activate plugins in the "${container}" container.\n${output}`
-		);
+		return ok;
+	})
+).then((results) => {
+	if (!results.every(Boolean)) {
+		process.exit(1);
 	}
-}
 
-if (failed) {
-	process.exit(1);
-}
-
-console.log(`Activated: ${plugins.join(', ')}.`);
+	console.log(`Activated: ${plugins.join(', ')}.`);
+});

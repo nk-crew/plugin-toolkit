@@ -543,6 +543,38 @@ check('an owned WordPress site disables Playwright webServer', () => {
 	}
 });
 
+check('each Playwright worker uses its own site', () => {
+	const { NK_CHECK_SITES, TEST_PARALLEL_INDEX, STORAGE_STATE_PATH } =
+		process.env;
+	const sites = ['a', 'b'].map((name) => ({
+		WP_BASE_URL: `http://${name}`,
+		STORAGE_STATE_PATH: `/${name}.json`,
+	}));
+	try {
+		process.env.NK_CHECK_SITES = JSON.stringify(sites);
+		const main = buildPlaywrightConfig(false);
+		assert.match(main.globalSetup, /scripts.global-setup\.js$/);
+		assert.equal(process.env.NK_CHECK_GLOBAL_SETUP, '/global-setup.js');
+		process.env.TEST_PARALLEL_INDEX = '1';
+		const { use } = buildPlaywrightConfig(false);
+		assert.equal(use.baseURL, 'http://b');
+		assert.equal(use.storageState, '/b.json');
+	} finally {
+		delete process.env.NK_CHECK_GLOBAL_SETUP;
+		for (const [name, value] of Object.entries({
+			NK_CHECK_SITES,
+			TEST_PARALLEL_INDEX,
+			STORAGE_STATE_PATH,
+		})) {
+			if (value === undefined) {
+				delete process.env[name];
+			} else {
+				process.env[name] = value;
+			}
+		}
+	}
+});
+
 check('navigations are bounded, not left to the per-test budget', () => {
 	const { use } = buildPlaywrightConfig(true);
 
@@ -604,27 +636,45 @@ check('activation upgrades the database first, in both sites', () => {
 		{ mode: 0o755 }
 	);
 
-	try {
+	const activate = () => {
+		fs.writeFileSync(log, '');
 		const result = spawnSync(
 			process.execPath,
 			[path.join(root, 'scripts', 'activate-plugin.js')],
-			{ cwd: project, encoding: 'utf-8' }
+			{
+				cwd: project,
+				encoding: 'utf-8',
+				env: { ...process.env, CI: '' },
+			}
 		);
 
 		assert.equal(result.status, 0, result.stderr);
 
-		const calls = fs
+		// The sites do not wait for each other; the sort keeps each one's order.
+		return fs
 			.readFileSync(log, 'utf-8')
 			.trim()
 			.split('\n')
-			.filter((line) => !line.includes('plugin list'));
+			.filter((line) => !line.includes('plugin list'))
+			.sort((a, b) => a.split(' ')[1].localeCompare(b.split(' ')[1]));
+	};
 
-		assert.deepEqual(calls, [
+	try {
+		const development = [
 			'run cli wp core update-db --quiet',
 			'run cli wp plugin activate my-plugin',
+		];
+		assert.deepEqual(activate(), [
+			...development,
 			'run tests-cli wp core update-db --quiet',
 			'run tests-cli wp plugin activate my-plugin',
 		]);
+
+		fs.writeFileSync(
+			path.join(project, '.wp-env.json'),
+			'{"testsEnvironment":false}'
+		);
+		assert.deepEqual(activate(), development);
 	} finally {
 		fs.rmSync(project, { recursive: true, force: true });
 	}

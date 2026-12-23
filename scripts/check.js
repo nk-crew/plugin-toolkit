@@ -24,7 +24,7 @@ const HELP = `Usage:
   nk-check run -- <command> [args...]
   nk-check test -- <command> [args...]
   nk-check phpunit -- [PHPUnit args...]
-  nk-check playwright [--config <file>] [--shards=2 [--php]] -- [Playwright args...]
+  nk-check playwright [--config <file>] [--workers=<2-8> | --shards=2] [--php] -- [Playwright args...]
   nk-check phpcs [--host] -- [PHPCS args...]
   nk-check play [--port <port>] -- [--wp <version>] [--php <version>]`;
 
@@ -33,14 +33,14 @@ function parse([name, ...args]) {
 		run: [],
 		test: [],
 		phpunit: [],
-		playwright: ['config', 'shards', 'php'],
+		playwright: ['config', 'workers', 'shards', 'php'],
 		phpcs: ['host'],
 		play: ['port'],
 	};
 	if (!Object.hasOwn(allowed, name)) {
 		throw new Error(HELP);
 	}
-	const options = { name, shards: 1, forward: [] };
+	const options = { name, shards: 1, workers: 1, forward: [] };
 	for (let index = 0; index < args.length; index++) {
 		const arg = args[index];
 		if (arg === '--') {
@@ -70,11 +70,19 @@ function parse([name, ...args]) {
 		options.shards = 1;
 	}
 
-	if (
-		options.php &&
-		(options.shards !== 2 || options.forward.includes('--list'))
-	) {
-		throw new Error('Use --php with a two-shard Playwright run.');
+	if (!/^[1-8]$/.test(options.workers)) {
+		throw new Error('Use one to eight Playwright workers.');
+	}
+	options.workers = Number(options.workers);
+	if (options.workers > 1 && options.shards > 1) {
+		throw new Error('Use either Playwright workers or shards.');
+	}
+	const sites = Math.max(options.workers, options.shards);
+
+	if (options.php && (sites === 1 || options.forward.includes('--list'))) {
+		throw new Error(
+			'Use --php with several Playwright workers or two shards.'
+		);
 	}
 	if (name === 'play') {
 		if (
@@ -107,12 +115,12 @@ function parse([name, ...args]) {
 				/^--(config|output|workers|fully-parallel)(=|$)|^-[cjo]($|.)/.test(
 					arg
 				) ||
-				(options.shards === 2 &&
+				(sites > 1 &&
 					/^--(shard|ui|debug|update-snapshots)(=|$)|^-u/.test(arg))
 		)
 	) {
 		throw new Error(
-			'Use the toolkit config and shard options with one worker per site.'
+			'Use the toolkit config, worker and shard options, which give each worker its own site.'
 		);
 	}
 	return options;
@@ -169,9 +177,12 @@ async function run(options, signal) {
 		return;
 	}
 
-	if (nested && (options.shards > 1 || options.name === 'play')) {
+	if (
+		nested &&
+		(options.shards > 1 || options.workers > 1 || options.name === 'play')
+	) {
 		throw new Error(
-			'Run Playground and parallel shards as top-level commands.'
+			'Run Playground and parallel Playwright as top-level commands.'
 		);
 	}
 	const scoped = nested
@@ -238,6 +249,9 @@ async function run(options, signal) {
 				release();
 			}
 		}
+		if (options.workers > 1) {
+			return await runWorkers();
+		}
 		await admit(async (site) => {
 			const [bin, ...args] = options.forward;
 			switch (options.name) {
@@ -285,6 +299,49 @@ async function run(options, signal) {
 		});
 	} finally {
 		releaseCheckout();
+	}
+
+	// One Playwright run hands spec files to workers with a site each, so a
+	// slow file holds up one worker instead of a fixed half of the suite.
+	async function runWorkers() {
+		const sites = Array.from({ length: options.workers }, () => ({
+			...scoped,
+		}));
+		const release = await localSlot(signal, root, {}, {});
+		const ready = [];
+		let finish;
+		const finished = new Promise((resolve) => {
+			finish = resolve;
+		});
+		try {
+			const results = await Promise.allSettled(
+				sites.map((env, index) =>
+					withSite(
+						{ root, signal, env, php: options.php && index === 0 },
+						async (siteEnv, folder) => {
+							ready.push(siteEnv);
+							if (ready.length < sites.length) return finished;
+							return runPlaywright(
+								context,
+								siteEnv,
+								options,
+								[],
+								folder,
+								ready
+							).finally(finish);
+						}
+					).catch((error) => {
+						// The other sites wait for a run that will not start.
+						finish();
+						throw error;
+					})
+				)
+			);
+			const failure = results.find(({ status }) => status === 'rejected');
+			if (failure) throw failure.reason;
+		} finally {
+			release();
+		}
 	}
 
 	async function admit(work) {

@@ -111,6 +111,24 @@ checkout keeps 8888/8889, linked worktrees get their own pair from 8900–8979,
 and explicit `WP_ENV_PORT` / `WP_ENV_TESTS_PORT` always win. Several branches
 can run their own WordPress at the same time.
 
+With `@wordpress/env` 12.4 on macOS or Linux, a plain `nk-wp-env start` runs
+wp-env's own steps side by side instead of one after another. The result is a
+normal wp-env environment, so every other `wp-env` command works on it. A start
+with options, another wp-env version or a failed step goes to `wp-env start`.
+Under `CI`, and for the sites of `nk-check`, the containers also leave out the
+compiler, Git, sudo and global PHPUnit that wp-env installs, Apache does not
+compress responses, and the database does not wait for the disk.
+
+Unpacking the images is most of a first start on a hosted GitHub runner. A step
+before it can keep Docker's storage in memory, which saves about ten seconds:
+
+```bash
+sudo systemctl stop docker.socket docker containerd
+sudo mount -t tmpfs tmpfs /var/lib/containerd
+sudo mount -t tmpfs tmpfs /var/lib/docker
+sudo systemctl start containerd docker
+```
+
 A worktree's first `nk-wp-env start`, or Playwright run, which starts it,
 picks the pair derived from its path, or
 the next one when another worktree holds it or something already listens on
@@ -127,8 +145,9 @@ containers hold the old one. A site that moves keeps the old port in absolute
 URLs stored in its content, such as image blocks.
 
 `nk-activate-plugins` runs `wp core update-db`, then activates the list in
-`nkPluginToolkit.plugins`, in order, in both environments, retrying while the
-site is still coming up. The database upgrade matters after a switch of the
+`nkPluginToolkit.plugins`, in order, in both environments, or in the only one
+when `.wp-env.json` sets `"testsEnvironment": false`. It retries while the site
+is still coming up. The database upgrade matters after a switch of the
 WordPress core version, when wp-admin redirects to `upgrade.php`. Wire it into
 `.wp-env.json`:
 
@@ -144,7 +163,8 @@ WordPress keeps a fixed name regardless of what the checkout is called. Order in
 `nkPluginToolkit.plugins` matters — the plugin itself first, then any test
 helper that inspects it.
 
-`nk-worktree-setup` prepares a fresh checkout: submodules, dependencies with
+`nk-worktree-setup` prepares a fresh checkout: submodules, copied from the main
+checkout when it has them, dependencies with
 pnpm or npm (whichever lockfile the plugin has), composer, and a running
 environment.
 
@@ -156,6 +176,7 @@ consumer's `@wordpress/env` 12.2 or later with Docker and MariaDB.
 ```bash
 npx nk-check phpunit -- --filter Test_Example
 npx nk-check playwright -- --project chromium gallery.spec.js
+npx nk-check playwright --workers=3
 npx nk-check playwright --shards=2
 npx nk-check phpcs --host
 npx nk-check run -- npm run lint:js
@@ -171,11 +192,17 @@ one site by default. `--shards=2` assigns tests
 using Playwright's own sharding and starts a different site for each shard.
 Keep the existing full CI and release commands.
 
-For local CI that already runs `check:phpcs` and `check:phpunit`, use
-`nk-check playwright --shards=2 --php --` after build and lint. Both sites
-start normally. The first saves its MariaDB database after `afterStart`, runs
+`--workers=<2-8>` starts that many sites and hands spec files to one worker per
+site in a single Playwright run, with one report. The global setup runs once
+for each site. The config and the specs must take the site from `WP_BASE_URL`
+and `STORAGE_STATE_PATH`, as `createPlaywrightConfig` does, and not from a fixed
+port. A machine with four cores is busy with two or three workers.
+
+For local CI that already runs `check:phpcs` and `check:phpunit`, add `--php` to
+`--workers` or `--shards=2`, such as `nk-check playwright --shards=2 --php --`,
+after build and lint. All sites start normally. The first saves its MariaDB database after `afterStart`, runs
 the two npm scripts in order, then replaces the entire database with that
-snapshot before either browser starts. PHP failures stop both shards. The
+snapshot before any browser starts. PHP failures stop the whole run. The
 snapshot covers the database only: PHP tests must clean up files they write.
 This mode requires the standard wp-env 12 Compose database on macOS or Linux.
 Pass browser options such as `--retries=2` after `--`. For test discovery,
@@ -199,9 +226,10 @@ need the active site's container. Direct Docker lookups of a service named
 Local checks in a regular Git clone keep WordPress and PHPUnit Git metadata
 in `.git/nk-plugin-toolkit/` by wp-env version. A clean install leaves it in place.
 Linked worktrees, non-Git copies and older releases use
-`node_modules/.cache/nk-plugin-toolkit/`. A clone can seed its first run
-from that older cache, so delete both directories to start fresh. Each site
-fetches the requested revisions and gets fresh files and a new database.
+`node_modules/.cache/nk-plugin-toolkit/`. A site takes a WordPress release it
+finds there without a request, and downloads any other revision. Each site gets
+fresh files and a new database. Its Docker images are shared by all checks on
+the machine and rebuilt after a week.
 
 In a Linux Amp orb, standalone `nk-check phpunit` and `nk-check playwright`
 keep one site running per checkout between calls, even after a failed test.
@@ -213,8 +241,8 @@ live mounts: tests must undo any writes to the repository itself.
 
 Use `NK_CHECK_FRESH=1 npm run check:phpunit` to discard the saved site and
 run once on a new site that gets removed afterwards. Reuse requires wp-env
-12.2 or 12.3, a standard single site and `nk-activate-plugins` as the start
-hook. CI, `nk-check test`, two-shard runs and custom setups still create
+12.2 to 12.4, a standard single site and `nk-activate-plugins` as the start
+hook. CI, `nk-check test`, runs with several sites and custom setups still create
 disposable sites.
 
 In a test command group, `nk-wp-env start` reuses the already started site.
@@ -227,9 +255,9 @@ The temporary auth state and site are removed when the group ends, including
 on failure and interruption. Manual `env:start` and its data belong to
 their own environment.
 
-Local commands wait for one of two machine-wide slots. A two-shard run waits
-for both slots together and starts the browsers after both sites are ready,
-so the first browser cannot block Docker from starting the second site.
+Local commands wait for one of two machine-wide slots. A run with several
+sites waits for both slots together and starts the browsers after all sites are
+ready, so the first browser cannot block Docker from starting another site.
 The slots listen on
 loopback ports 46170 and 46171 for the lifetime of the check. Nested commands
 share the parent's slot. CI jobs manage their own capacity. If Oner is
@@ -241,8 +269,8 @@ loopback ports 46172 and 46173 to keep site startup and teardown out of
 the other slot's Playwright run. Two sites can still start together, and
 both browsers can run at once. A late start waits for the active browser.
 
-Each checkout runs one check group at a time. A two-shard group shares that
-checkout's turn and takes one machine slot per site. This keeps dependency
+Each checkout runs one check group at a time. A run with several sites
+shares that checkout's turn and takes both machine slots. This keeps dependency
 installs from racing with another check in the same checkout. Playground
 runs independently and binds its browser endpoint to loopback.
 
