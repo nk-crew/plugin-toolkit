@@ -54,6 +54,28 @@ const { createLintStagedConfig } = require('@nk-crew/plugin-toolkit/lint-staged'
 module.exports = createLintStagedConfig();
 ```
 
+## Webpack minimizer
+
+```js
+const { createMinimizer } = require('@nk-crew/plugin-toolkit/minimizer');
+
+module.exports = {
+	...defaultConfig,
+	optimization: { ...defaultConfig.optimization, minimizer: createMinimizer() },
+};
+```
+
+It minifies scripts with SWC under the options of `@wordpress/scripts`, which
+keep the names of the translation functions and the notes to translators.
+`terser-webpack-plugin` and `@swc/core` come with the toolkit. Add
+`"@swc/core": false` to `allowBuilds` in `pnpm-workspace.yaml`, because pnpm
+stops on a package with an install script that it was not told about.
+
+- `extractComments: true` moves license comments into a `.LICENSE.txt` file.
+  They are dropped by default.
+- `transform: (code, isModule) => code` changes each minified script, except
+  one with a source map, which the change would shift.
+
 ## Playwright
 
 ```js
